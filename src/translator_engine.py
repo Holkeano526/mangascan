@@ -3,12 +3,14 @@ Pipeline asíncrono continuo — cero serialización a disco entre fases.
 Mantiene una única instancia de MangaTranslator viva en memoria (singleton).
 """
 import asyncio
+import copy
 import logging
 import json
 import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,8 @@ class TraductorMangaOptimizado:
         self.font_size_min = font_size_min
         self._translator = None  # lazy singleton
         self._config_cache = None
+        self._config_ocr = None  # copia propia para el OCR en hilo (ver leer_pagina)
+        self._hilo_ocr = None    # ThreadPoolExecutor de 1 hilo, bajo demanda
         self.contexts: dict = {}  # contexto por página (liberado tras renderizar)
 
     def _get_translator(self):
@@ -99,6 +103,9 @@ class TraductorMangaOptimizado:
             # Parches de velocidad con resultado idéntico (colocación de textos)
             from .optimizaciones_mit import aplicar as aplicar_optimizaciones
             aplicar_optimizaciones()
+            # OCR 48px más rápido en CPU con el mismo texto (beam search sin trabajo repetido)
+            from .ocr_rapido import aplicar as aplicar_ocr_rapido
+            aplicar_ocr_rapido()
         return self._translator
 
     def _get_config(self, mode: str = "full", fast_mode: bool = False):
@@ -139,8 +146,13 @@ class TraductorMangaOptimizado:
         Deja el contexto de la página en self.contexts y devuelve las burbujas
         ({id, src}). La traducción va aparte (traducir_pagina) para que el
         orquestador pueda lanzarla en segundo plano mientras la CPU detecta la
-        página siguiente.
+        página siguiente. Equivale a detectar_lineas + leer_pagina en serie.
         """
+        await self.detectar_lineas(img_path)
+        return await self.leer_pagina(img_path)
+
+    async def detectar_lineas(self, img_path: Path) -> None:
+        """Fase A1a: detección de líneas de texto (DBNet: iGPU, cascada o CPU)."""
         translator = self._get_translator()
         from manga_translator import Context
         from manga_translator.utils import load_image
@@ -154,8 +166,38 @@ class TraductorMangaOptimizado:
         ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
 
         ctx.textlines, ctx.mask_raw, ctx.mask = await translator._run_detection(cfg_detect, ctx)
-        ctx.textlines = await translator._run_ocr(cfg_detect, ctx)
-        ctx.text_regions = await translator._run_textline_merge(cfg_detect, ctx)
+        # Config propia del OCR: la compartida la retoca _get_config("full") desde
+        # el hilo principal mientras el OCR puede estar corriendo en otro hilo.
+        if self._config_ocr is None:
+            self._config_ocr = copy.deepcopy(cfg_detect)
+        self.contexts[img_path.name] = ctx
+
+    async def leer_pagina(self, img_path: Path, en_hilo: bool = False) -> list[dict]:
+        """Fase A1b (CPU): OCR de las líneas detectadas y agrupado en burbujas.
+
+        Con en_hilo=True corre en un hilo aparte (PyTorch suelta el GIL), así el
+        orquestador puede detectar la página siguiente o renderizar otra en la
+        iGPU mientras tanto (ver MANGASCAN_SOLAPAR_OCR en orquestador.py).
+        """
+        if not en_hilo:
+            return await self._leer(img_path)
+        return await self.lanzar_lectura(img_path)
+
+    def lanzar_lectura(self, img_path: Path) -> asyncio.Future:
+        """Arranca YA el OCR de la página en el hilo de OCR y devuelve su futuro."""
+        if self._hilo_ocr is None:
+            self._hilo_ocr = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr")
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._hilo_ocr, lambda: asyncio.run(self._leer(img_path)))
+
+    async def _leer(self, img_path: Path) -> list[dict]:
+        translator = self._get_translator()
+        ctx = self.contexts.get(img_path.name)
+        if ctx is None:
+            raise ValueError(f"Contexto no encontrado para {img_path.name}. ¿Se saltó detectar_lineas?")
+        cfg = self._config_ocr
+        ctx.textlines = await translator._run_ocr(cfg, ctx)
+        ctx.text_regions = await translator._run_textline_merge(cfg, ctx)
 
         bubbles = [{"id": i, "src": region.text} for i, region in enumerate(ctx.text_regions or [])]
         if not bubbles:
@@ -167,8 +209,6 @@ class TraductorMangaOptimizado:
         ctx.img_colorized = None
         ctx.img_rgb = None
         ctx.img_alpha = None
-
-        self.contexts[img_path.name] = ctx
         return bubbles
 
     async def traducir_pagina(self, img_path: Path, bubbles: list[dict]) -> list[dict]:

@@ -83,8 +83,10 @@ async def procesar_tomo_async(
     # ADELANTO páginas por delante del render, así viajan varias traducciones a la
     # vez y la CPU no espera a la API. Orden con ADELANTO=3:
     #   detectar N -> lanzar traducción N -> renderizar N-2 -> detectar N+1 ...
-    # Las etapas de CPU nunca corren a la vez (no compiten por núcleos ni RAM);
-    # como mucho hay ADELANTO+1 contextos de página vivos (sin imágenes, solo máscaras).
+    # Las etapas de CPU no corren a la vez (no compiten por núcleos ni RAM), salvo el
+    # OCR, que con la detección en la iGPU se solapa con ella y con el render (ver
+    # MANGASCAN_SOLAPAR_OCR más abajo). Como mucho hay ADELANTO+2 contextos de página
+    # vivos (sin imágenes, solo máscaras; el que está en OCR aún con su imagen).
     # Con el detector en cascada (25/11/2026) la CPU tarda menos que DeepSeek y con
     # ADELANTO=1 la tubería esperaba a la API: por eso se subió a 3.
     adelanto = max(1, int(os.environ.get("MANGASCAN_ADELANTO", "3")))
@@ -117,6 +119,34 @@ async def procesar_tomo_async(
             f"transcurrido {formatear_tiempo(transcurrido)}"
         )
 
+    async def _lanzar(lect: dict) -> None:
+        """Espera el OCR de una página detectada y lanza su traducción en segundo plano."""
+        img_path, render_img = lect["img"], lect["render"]
+        try:
+            bubbles = await lect["ocr"]
+            if bubbles:
+                tarea = asyncio.ensure_future(pipeline.traducir_pagina(img_path, bubbles))
+                # Ceder el control un instante: la tarea arranca y entrega la petición
+                # HTTP a su hilo YA. Sin esto no empezaba hasta el siguiente await real
+                # (el render), y las traducciones salían en tandas con la CPU esperando.
+                await asyncio.sleep(0)
+                pendientes.append({"img": img_path, "render": render_img, "tarea": tarea, "idx": lect["idx"]})
+            else:
+                # Sin texto detectado: copiar la página original tal cual
+                pipeline.liberar_contexto(img_path.name)
+                shutil.copy2(img_path, render_img)
+                logger.info(f"  ✓ {img_path.name} sin texto, copiada")
+        except Exception as e:
+            _fallo(img_path, render_img, e)
+
+    # Solapar el OCR (CPU) con la iGPU: el OCR de la página N corre en un hilo
+    # mientras el hilo principal detecta la N+1 y renderiza las anteriores
+    # (inpainting en la iGPU). Solo compensa si la detección va en la iGPU; con
+    # todo en CPU, detección y OCR se pelearían por los mismos núcleos.
+    #   MANGASCAN_SOLAPAR_OCR=auto (por defecto) | 1 | 0
+    solapar = None  # se decide tras cargar los modelos (primera página)
+    leyendo = None  # OCR en curso de la página anterior (modo solapado)
+
     logger.info("--- Procesando páginas (detección → traducción en paralelo → render) ---")
     pendientes: deque[dict] = deque()
     for idx, img_path in enumerate(imgs, start=1):
@@ -126,30 +156,32 @@ async def procesar_tomo_async(
             continue
 
         logger.info(f"Página {idx}/{total}: {img_path.name}")
-        actual = None
         try:
-            bubbles = await pipeline.detectar_pagina(img_path)
-            if bubbles:
-                tarea = asyncio.ensure_future(pipeline.traducir_pagina(img_path, bubbles))
-                # Ceder el control un instante: la tarea arranca y entrega la petición
-                # HTTP a su hilo YA. Sin esto no empezaba hasta el siguiente await real
-                # (el render), y las traducciones salían en tandas con la CPU esperando.
-                await asyncio.sleep(0)
-                actual = {"img": img_path, "render": render_img, "tarea": tarea, "idx": idx}
+            await pipeline.detectar_lineas(img_path)
+            if solapar is None:
+                solapar = _decidir_solapamiento()
+            lect = {"img": img_path, "render": render_img, "idx": idx}
+            if solapar:
+                lect["ocr"] = pipeline.lanzar_lectura(img_path)
             else:
-                # Sin texto detectado: copiar la página original tal cual
-                pipeline.liberar_contexto(img_path.name)
-                shutil.copy2(img_path, render_img)
-                logger.info(f"  ✓ {img_path.name} sin texto, copiada")
+                lect["ocr"] = pipeline.leer_pagina(img_path)
         except Exception as e:
             _fallo(img_path, render_img, e)
+            lect = None
 
-        if actual is not None:
-            pendientes.append(actual)
-        # Mientras las traducciones viajan, renderizar la más antigua
+        if solapar:
+            # La página anterior ya terminó (o casi) su OCR durante esta detección
+            if leyendo is not None:
+                await _lanzar(leyendo)
+            leyendo = lect
+        elif lect is not None:
+            await _lanzar(lect)
+        # Mientras las traducciones viajan (y el OCR de esta página corre), renderizar la más antigua
         while len(pendientes) >= adelanto:
             await _terminar(pendientes.popleft())
 
+    if leyendo is not None:
+        await _lanzar(leyendo)
     while pendientes:
         await _terminar(pendientes.popleft())
     logger.info(f"Páginas procesadas en {formatear_tiempo(time.time() - t_inicio)}")
@@ -186,6 +218,30 @@ async def procesar_tomo_async(
         logger.info("Temporales eliminados.")
 
     return resumen
+
+
+def _decidir_solapamiento() -> bool:
+    """MANGASCAN_SOLAPAR_OCR: 1 = siempre, 0 = nunca, auto = si el detector va en la iGPU."""
+    modo = os.environ.get("MANGASCAN_SOLAPAR_OCR", "auto").strip().lower()
+    if modo in ("1", "si", "sí", "true"):
+        activo = True
+    elif modo in ("0", "no", "false"):
+        activo = False
+    else:
+        from .aceleracion import en_gpu
+        activo = en_gpu()["det"]
+    detalle = ""
+    if activo:
+        # El hilo principal sigue trabajando (render, envío a la iGPU) mientras el
+        # OCR corre: por defecto el OCR deja un núcleo libre. MANGASCAN_OCR_HILOS manda.
+        from . import ocr_rapido
+        if ocr_rapido.hilos_env() == 0:
+            import torch
+            ocr_rapido.fijar_hilos(max(1, torch.get_num_threads() - 1))
+        if ocr_rapido.hilos():
+            detalle = f", OCR con {ocr_rapido.hilos()} hilos"
+    logger.info(f"OCR solapado con la iGPU: {'sí' if activo else 'no'} (MANGASCAN_SOLAPAR_OCR={modo}){detalle}")
+    return activo
 
 
 def procesar_tomo(
