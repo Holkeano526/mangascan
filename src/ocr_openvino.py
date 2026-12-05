@@ -17,8 +17,10 @@ tools/convertir_ocr_openvino.py.
 
 Variables de entorno:
   MANGASCAN_OCR_DEVICE     AUTO (por defecto) | GPU | CPU | TORCH
-                           AUTO: iGPU si existe (y MANGASCAN_GPU no es 0); si no, OpenVINO CPU.
-                           GPU:  solo iGPU; si no hay, PyTorch.
+                           AUTO: OpenVINO CPU. En el NAS (i5-1135G7) iguala a la iGPU en FP32
+                                 con el mismo texto que PyTorch, y deja la iGPU libre para el
+                                 detector y el inpainting, que trabajan a la vez (ver README).
+                           GPU:  solo iGPU; si no hay o no compila, PyTorch.
                            CPU:  OpenVINO en CPU.
                            TORCH (u OFF/0): el camino original de PyTorch, sin tocar nada.
   MANGASCAN_OCR_PRECISION  f32 (por defecto) | f16. Precisión en la GPU. En CPU siempre f32.
@@ -266,7 +268,7 @@ def _crear_red():
         logger.info(f"OCR 48px: OpenVINO no disponible ({e}); sigue en PyTorch")
         return None
     candidatos = []
-    if m in ("AUTO", "GPU") and gpu_disponible():
+    if m == "GPU" and gpu_disponible():
         candidatos.append("GPU")
     if m in ("AUTO", "CPU"):
         candidatos.append("CPU")

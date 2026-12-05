@@ -112,7 +112,7 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con
 | Detector en iGPU | 0 de 220 cajas de texto perdidas, sin falsos positivos |
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
-| OCR con OpenVINO en CPU | 467 de 467 líneas con el mismo texto y color (16 páginas) |
+| OCR con OpenVINO en CPU | mismo texto y color en todas las líneas: 313 en el NAS y 467 en un PC |
 
 ---
 
@@ -185,19 +185,27 @@ docker run --rm --memory 4g --cpus 4 --cpu-shares 512 --user 1000:100   --device
 
 Imprime los segundos por página de cada modo y las líneas cuyo texto cambia respecto a PyTorch. Elige el modo más rápido que dé `0 con texto distinto` (o casi) y fíjalo con `MANGASCAN_OCR_DEVICE`. Si la iGPU cambia texto en `f16`, déjala en `f32`, o usa `CPU`.
 
-**3. Activar.** Con los modelos en su sitio, basta con reiniciar el servicio. `AUTO` usa la iGPU si existe y compila; si no, OpenVINO en CPU; si no, PyTorch. El log muestra `OCR 48px: OpenVINO GPU` (o `CPU`), y al final de cada tomo `OCR OpenVINO …: X s/lote, N fallo(s) con vuelta a PyTorch`.
+**3. Activar.** Con los modelos en su sitio, basta con reiniciar el servicio. `AUTO` usa OpenVINO en CPU; si no puede, PyTorch. La iGPU solo se usa con `MANGASCAN_OCR_DEVICE=GPU`: en el NAS no gana a la CPU sin cambiar texto, y así queda libre para el detector y el inpainting (ver la tabla). El log muestra `OCR 48px: OpenVINO CPU` (o `GPU`), y al final de cada tomo `OCR OpenVINO …: X s/lote, N fallo(s) con vuelta a PyTorch`.
 
 **Vuelta a PyTorch.** Si OpenVINO no está, falta un modelo o no compila, el OCR sigue en PyTorch. Si un lote falla en OpenVINO, ese lote se repite en PyTorch. También se repite si algún haz no termina dentro del máximo de caracteres que caben en la línea, porque eso indica que el dispositivo devuelve basura.
 
-**Resultados.** Medido en un PC con Ryzen 7 5700X (sin iGPU Intel). La GPU de ese PC es AMD y el plugin GPU de OpenVINO no compila en ella, así que **la iGPU del NAS falta por medir** con el paso 2. Son 10 páginas reales con 310 líneas: 4 del capítulo en español de *20th Century Boys* y 6 de un tomo en inglés. Solo se mide el OCR (sin detección).
+**Resultados en el NAS** (i5-1135G7, iGPU Iris Xe). Se midió en un contenedor desechable con `--cpus=2`, `OMP_NUM_THREADS=2` y sin trabajos en curso. Solo se mide el OCR, sin detección.
 
-| OCR 48px, 10 páginas | 4 hilos (como el NAS) | 8 hilos |
-|---|---|---|
-| PyTorch (original) | 41,7–44,9 s (4,2–4,5 s/pág.) | 24,5–34,2 s |
-| OpenVINO CPU | **23,9–28,4 s (2,4–2,8 s/pág.)** | 23,7–30,8 s |
-| Texto distinto de PyTorch | — | 0 de 310 líneas (y 0 colores) |
+| OCR 48px, s/página | 16 págs. en japonés (156 líneas) | 6 págs. en español (157 líneas) | Texto distinto de PyTorch |
+|---|---|---|---|
+| PyTorch (original) | 3,82 | 5,94 | — |
+| **OpenVINO CPU** (`AUTO`) | **2,63** (2,52 en régimen estable) | **4,04** | **0** (y 0 colores) |
+| OpenVINO iGPU FP32 (`GPU`) | 2,83 (2,50 en régimen estable) | 5,24 | 0 (y 0 colores) |
+| OpenVINO iGPU FP16 (`GPU` + `f16`) | 2,28 (1,92 en régimen estable) | 4,32 | 1–2 líneas, y ~34 colores |
 
-Son rangos entre varias repeticiones: el PC tenía otras pruebas en marcha. Con 4 hilos, OpenVINO en CPU va **~1,6 veces más rápido**. Con 8 hilos la mejora es pequeña y ruidosa. Con otras 6 páginas del capítulo en español (157 líneas, 4 hilos), el OCR pasó de 3,96 a 2,62 s/página con el mismo texto.
+- OpenVINO en CPU lee el OCR **~1,45 veces más rápido** con exactamente el mismo texto.
+- La iGPU en FP32 da el mismo texto, pero no es más rápida: compila kernels para cada forma nueva, y la línea, el lote y el número de caracteres cambian todo el rato.
+- La iGPU en FP16 es la más rápida, pero cambia alguna línea; por ejemplo `HORMI4A...` → `HORMI4A..` o `そこでしろ` → `そこ`.
+- Además, en la tubería el detector y el inpainting ya usan la iGPU mientras el OCR de otra página trabaja.
+
+Por todo eso, `AUTO` usa la CPU. "Régimen estable" es el mejor tiempo de 2 repeticiones; el resto, una sola pasada.
+
+En un PC con Ryzen 7 5700X (4 hilos), 10 páginas con 310 líneas pasaron de 41,7–44,9 s a 23,9–28,4 s, también con 0 diferencias.
 
 > **Aviso de OpenVINO 2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
 
@@ -216,7 +224,7 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Nombre del modelo (antes `deepseek-v4-flash`, que DeepSeek ya solo redirige). |
 | `MANGASCAN_DETECTOR` | `auto` | `auto` (iGPU → cascada INT8 → PyTorch), `gpu`, `cascada` o `pytorch`. |
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
-| `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px`: `AUTO` (iGPU → OpenVINO CPU → PyTorch), `GPU`, `CPU` (OpenVINO CPU) o `TORCH` (el original). |
+| `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px`: `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` | Hilos de inferencia en CPU. Iguálalos a las CPU asignadas y a los núcleos **físicos**: con más hilos que CPU, el contenedor se frena a sí mismo. |
