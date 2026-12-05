@@ -123,6 +123,9 @@ class TraductorMangaOptimizado:
             # Inpainting en la iGPU si existe (si no, PyTorch en CPU como siempre)
             from .aceleracion import activar_inpainting_gpu
             activar_inpainting_gpu()
+            # OCR 48px en OpenVINO (iGPU o CPU) según MANGASCAN_OCR_DEVICE; si no, PyTorch
+            from .ocr_openvino import activar as activar_ocr_openvino
+            activar_ocr_openvino()
             # Parches de velocidad con resultado idéntico (colocación de textos)
             from .optimizaciones_mit import aplicar as aplicar_optimizaciones
             aplicar_optimizaciones()

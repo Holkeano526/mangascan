@@ -191,6 +191,9 @@ async def procesar_tomo_async(
     from .aceleracion import resumen as resumen_gpu
     if (linea := resumen_gpu()):
         logger.info(linea)
+    from .ocr_openvino import resumen as resumen_ocr
+    if (linea := resumen_ocr()):
+        logger.info(linea)
 
     # ── Ensamblaje: PDF final ──────────────────────────────────────────────
     logger.info("\n--- Generando PDF ---")
