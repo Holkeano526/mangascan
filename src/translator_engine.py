@@ -35,6 +35,29 @@ SYSTEM_PROMPT = (
 )
 
 
+# ─── Modelo de OCR ────────────────────────────────────────────────────
+# Valores que acepta manga-image-translator en cfg.ocr.ocr (enum Ocr de config.py).
+MODELOS_OCR = ("48px", "48px_ctc", "32px", "mocr")
+OCR_POR_DEFECTO = "48px"
+
+
+def modelo_ocr(valor: str | None = None) -> str:
+    """Modelo de OCR a usar, leído de MANGASCAN_OCR (función pura si se pasa valor).
+
+    Valores: 48px (por defecto), 48px_ctc, 32px, mocr. Un valor desconocido
+    no rompe el arranque: avisa y usa el de por defecto.
+    """
+    if valor is None:
+        valor = os.environ.get("MANGASCAN_OCR", "")
+    valor = (valor or "").strip().lower()
+    if not valor:
+        return OCR_POR_DEFECTO
+    if valor not in MODELOS_OCR:
+        logger.warning(f"MANGASCAN_OCR={valor!r} no es válido {MODELOS_OCR}; se usa {OCR_POR_DEFECTO}")
+        return OCR_POR_DEFECTO
+    return valor
+
+
 def parsear_traduccion(contenido: str, ids_originales: set[str]) -> dict[str, str]:
     """Limpia y valida la respuesta del modelo. Función pura (testeable).
 
@@ -117,6 +140,10 @@ class TraductorMangaOptimizado:
             # ... using simple text sorting") y caía a este mismo orden: costaba
             # ~0,5 s/página y escribía una imagen de depuración. Resultado idéntico.
             cfg.force_simple_sort = True
+            # Modelo de OCR elegible con MANGASCAN_OCR (ver README, "Modelos de OCR")
+            from manga_translator.config import Ocr
+            cfg.ocr.ocr = Ocr(modelo_ocr())
+            logger.info(f"OCR: {cfg.ocr.ocr.value}")
             self._config_cache = cfg
 
         cfg = self._config_cache

@@ -86,7 +86,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`) y evaluar la cascada. |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`). |
 
 ---
 
@@ -172,6 +172,7 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Nombre del modelo (antes `deepseek-v4-flash`, que DeepSeek ya solo redirige). |
 | `MANGASCAN_DETECTOR` | `auto` | `auto` (iGPU → cascada INT8 → PyTorch), `gpu`, `cascada` o `pytorch`. |
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
+| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` | Hilos de inferencia en CPU. Iguálalos a las CPU asignadas y a los núcleos **físicos**: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
@@ -192,6 +193,57 @@ Edita la constante `SYSTEM_PROMPT` en `src/translator_engine.py`: tono, honoríf
 ### Sensibilidad de la detección
 
 Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detector.text_threshold` y `cfg.detector.box_threshold`. La configuración se comparte entre detección y render, así que solo hay que cambiarla en un sitio. Más detalles en la [documentación de manga-image-translator](https://github.com/zyddnys/manga-image-translator).
+
+### Modelos de OCR
+
+`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator:
+
+| Valor | Qué es |
+|---|---|
+| `48px` (por defecto) | Modelo autorregresivo propio de manga-image-translator: japonés, coreano, inglés y algo de chino. |
+| `48px_ctc` | Variante CTC del anterior (modelo antiguo). |
+| `32px` | Primer modelo de manga-image-translator, más pequeño. |
+| `mocr` | [manga-ocr](https://github.com/kha-white/manga-ocr) (solo **japonés**). Además ejecuta el `48px` para sacar los colores del texto, así que siempre es más lento que él. Descarga unos 450 MB de Hugging Face la primera vez. |
+
+Los modelos que faltan se descargan solos en `/config/models` la primera vez que se usan. Un valor desconocido no rompe el arranque: se avisa en el log y se usa `48px`.
+
+**Comparativa (diciembre de 2026).** Se midió con `tools/bench_ocr.py` en el NAS (i5-1135G7), en un contenedor desechable con `--cpus=2` y `OMP_NUM_THREADS=2`. Se compara solo el OCR: la detección es la misma para los cuatro modelos y no cuenta en el tiempo.
+
+*Manga japonés, 16 páginas (157 líneas detectadas):*
+
+| Modelo | OCR s/página | ms/línea | Líneas leídas | Errores de lectura (revisión manual) | Calidad |
+|---|---|---|---|---|---|
+| **`48px`** | **3,5** | **352** | 155/157 | 2 SFX a mano leídos como basura, 2 kana pequeños | ✅ La mejor en diálogo |
+| `48px_ctc` | 34,9 | 3554 | 153/157 | ~5 kanji/kana mal leídos (苔→苦, 饗→響) | ⚠️ Peor que `48px` en todo |
+| `32px` | 32,9 | 3349 | 150/157 | ~8 errores y **3 líneas de diálogo perdidas** | ❌ |
+| `mocr` | 9,3 | 948 | 157/157 | 3 errores en diálogo y títulos limpios, 1 texto inventado sobre el dibujo; acierta 3 SFX a mano que `48px` no lee | ⚠️ Mejor solo en onomatopeyas |
+
+*Manga en inglés (con algunas viñetas en japonés), 11 páginas (314 líneas detectadas):*
+
+| Modelo | OCR s/página | ms/línea | Líneas leídas | Calidad |
+|---|---|---|---|---|
+| **`48px`** | **8,6** | **300** | 302/314 | ✅ Lee bien inglés y japonés en la misma página |
+| `48px_ctc` | 75,8 | 2656 | 281/314 | ❌ Se salta casi todo el japonés de la página bilingüe |
+| `32px` | 63,1 | 2209 | 289/314 | ❌ Añade letras sueltas al final (`PREPARING FORF`) |
+| `mocr` | 23,1 | 809 | 314/314 | ❌ Solo sabe japonés: devuelve el inglés sin espacios y con letras cambiadas, y se inventa frases en japonés |
+
+**Recomendación: dejar `48px`.** Es el más rápido en el NAS y el que mejor lee los diálogos en los dos idiomas. `mocr` puede servir para un manga japonés con muchas onomatopeyas escritas a mano, a cambio de tardar unas 2,7 veces más en el OCR. `32px` y `48px_ctc` no aportan nada en ningún caso.
+
+En el NAS, `32px` y `48px_ctc` fueron unas 10 veces más lentos que `48px`. En un PC con 4 hilos libres la diferencia era mucho menor: `32px` incluso fue un 40 % más rápido que `48px`, aunque leyó peor. Ese salto con 2 CPU no se investigó porque la calidad ya los descarta.
+
+**Repetir la medición** con otras páginas (no traduce ni gasta API):
+
+```bash
+python tools/bench_ocr.py --pdf manga.pdf --paginas 10,30,50-52 \
+    --modelos 48px,48px_ctc,32px,mocr --repeticiones 2 --salida bench_ocr/
+```
+
+Deja en `bench_ocr/` estos archivos:
+- `resumen.md`: la tabla de tiempos y métricas automáticas (líneas vacías, basura, escritura y parecido con la referencia);
+- `lineas.tsv`: lo que leyó cada modelo en cada caja, para revisarlo a mano;
+- `resultados.json`: todo en bruto.
+
+Con `--resumir bench_ocr/resultados.json` se rehace el resumen sin volver a ejecutar nada.
 
 ---
 
