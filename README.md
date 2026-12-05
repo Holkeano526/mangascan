@@ -65,7 +65,7 @@ Cada tomo pasa por tres fases:
 
 1. **Extracción (una vez).** `pdf_extractor.py` convierte cada página en PNG a la resolución de su imagen escaneada, con 250 DPI como techo. Los PDF de manga suelen ser una imagen por página; renderizarlos a DPI fijo los ampliaba hasta 6,8 veces sin ganar detalle.
 2. **Tubería página a página.** `orquestador.py` encadena tres etapas y mantiene hasta 3 páginas detectadas por delante del render. Orden: detectar N → lanzar la traducción de N → renderizar N‑2 → detectar N+1…
-   - **A · Detectar** (`detectar_pagina`): detección de texto (DBNet, en la iGPU), OCR (modelo `48px`, CPU) y agrupado de líneas en burbujas.
+   - **A · Detectar** (`detectar_lineas` + `leer_pagina`): detección de texto (DBNet, en la iGPU), OCR (modelo `48px`, CPU) y agrupado de líneas en burbujas. Con la detección en la iGPU, el OCR de cada página corre en un hilo aparte mientras la iGPU detecta la siguiente y borra el texto de las anteriores (ver [OCR en CPU](#ocr-en-cpu-ocr_rapidopy)).
    - **B · Traducir** (`traducir_pagina`): petición a DeepSeek en un hilo, para que la CPU no espere. Incluye reintentos con *backoff* ante `HTTP 429` y la validación anti-asiática.
    - **C · Renderizar** (`renderizar_pagina`): refinado de la máscara, borrado del texto original (inpainting AOT, en la iGPU) y dibujo del texto en español.
 3. **Ensamblaje (una vez).** `pdf_builder.py` comprime las páginas a JPEG y las cose con `img2pdf` en streaming. El PDF final queda en la Biblioteca de la web.
@@ -84,6 +84,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/aceleracion.py` | Detector e inpainting en la iGPU Intel (OpenVINO FP16), con caché de kernels y vuelta a CPU. |
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
+| `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
 | `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`). |
@@ -110,6 +111,73 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU.
 | Detector en iGPU | 0 de 220 cajas de texto perdidas, sin falsos positivos |
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
+| OCR rápido (`ocr_rapido.py`) | 521 líneas de 27 páginas con el mismo texto, la misma probabilidad (bit a bit) y los mismos colores (medido en el NAS) |
+
+### OCR en CPU (`ocr_rapido.py`)
+
+El OCR `48px` es la fase más lenta en páginas con mucho texto. Perfilado en CPU con 4 hilos, por página densa:
+
+| Parte | Peso antes | Qué se hizo |
+|---|---|---|
+| Backbone convolucional (ConvNeXt) sobre las líneas recortadas | ~50 % | Nada: es cálculo puro. `channels_last` dio lo mismo, y cambiar el lote cambia el texto (ver abajo). |
+| Atención cruzada del decodificador (beam search, 5 haces) | ~25 % | En **cada paso** se volvían a proyectar las claves y valores de toda la línea codificada (`k_proj`/`v_proj` + XPOS), y **5 veces**, una por haz, aunque la línea no cambia. Ahora se proyectan solo cuando cambian las filas del lote (tras el primer paso y cuando termina alguna línea), con la misma forma que el original: proyectar una sola copia por línea era más rápido, pero cambiaba bits de la probabilidad en lotes pequeños. |
+| Caché del decodificador | ~2 % | Reservaba 255 posiciones por haz y las copiaba enteras cada vez que una línea terminaba. Ahora crece con la secuencia. |
+| Agrupado previo de líneas (`_generate_text_direction`) | ~2-4 % | Comparaba todas las parejas con polígonos de shapely. Un prefiltro exacto descarta las parejas cuyas cajas ya están más lejos que el umbral (un polígono está dentro de su caja). |
+| Resto | | `torch.inference_mode` en lugar de `no_grad`. |
+
+Los parches repiten las mismas operaciones en el mismo orden, así que **el resultado es idéntico bit a bit** (texto, probabilidad y colores). Agrupar los 5 haces en una sola multiplicación era igual de rápido, pero cambiaba el último bit de 69 probabilidades: se descartó.
+
+**Solapamiento con la iGPU.** Con la detección en la iGPU, la CPU quedaba ociosa mientras la iGPU detectaba o borraba texto. Ahora el OCR de la página N corre en un hilo aparte mientras el hilo principal detecta la N+1 y renderiza las anteriores (inpainting en la iGPU). Por defecto el OCR usa entonces un hilo menos que el total (3 de 4) para dejar un núcleo al hilo principal y a los demás contenedores; con 3 hilos el OCR tarda algo más que con 4. Si la detección va en CPU no se solapa: detección y OCR se pelearían por los mismos núcleos.
+
+**Probado y descartado:**
+- **Tamaño de lote** (`max_chunk_size`, 16 líneas): el relleno de las líneas más cortas entra en el campo receptivo del backbone, así que cambiar el lote **cambia el texto** (con 8: 3 líneas distintas en 27 páginas; con 4: 8) sin ganar velocidad (8: −2 %, 4: +5 %). Se queda en 16.
+- **Ordenar las líneas por anchura**: el original ya lo hace.
+- Saltar la capa de salida (46 272 caracteres) de los haces terminados: exacto, pero solo ahorra el 0,7 % de las filas.
+
+**Tiempo de OCR por página**, antes → después (27 páginas reales: `a*` de un tomo en inglés, `b*` de uno en japonés). Medido en el NAS (i5-1135G7) en un contenedor desechable desde la imagen de `mangascan-ai` con `--cpus=4` y 4 hilos de PyTorch; mínimo de 2 repeticiones intercaladas original/rápido en el mismo proceso, comparando texto, probabilidad y colores de cada línea:
+
+| Página | Líneas detectadas | Antes (s) | Después (s) | Mejora | Texto idéntico |
+|---|---|---|---|---|---|
+| `a000` | 4 | 0,63 | 0,51 | 1,24× | sí |
+| `a001` | 39 | 5,33 | 4,53 | 1,18× | sí |
+| `a002` | 79 | 16,99 | 13,81 | 1,23× | sí |
+| `a003` | 73 | 10,41 | 8,70 | 1,20× | sí |
+| `a004` | 43 | 6,89 | 5,78 | 1,19× | sí |
+| `a005` | 32 | 4,74 | 4,08 | 1,16× | sí |
+| `a006` | 20 | 2,96 | 2,66 | 1,11× | sí |
+| `a007` | 7 | 0,81 | 0,73 | 1,11× | sí |
+| `a008` | 34 | 6,76 | 5,95 | 1,14× | sí |
+| `a009` | 8 | 7,10 | 5,50 | 1,29× | sí |
+| `b004` | 8 | 5,32 | 4,06 | 1,31× | sí |
+| `b016` | 13 | 3,94 | 3,56 | 1,11× | sí |
+| `b028` | 7 | 1,31 | 1,16 | 1,13× | sí |
+| `b040` | 12 | 3,39 | 3,00 | 1,13× | sí |
+| `b052` | 9 | 3,68 | 3,29 | 1,12× | sí |
+| `b064` | 9 | 3,38 | 2,86 | 1,18× | sí |
+| `b076` | 10 | 2,79 | 2,52 | 1,11× | sí |
+| `b088` | 19 | 7,80 | 7,02 | 1,11× | sí |
+| `b100` | 2 | 0,61 | 0,60 | 1,02× | sí |
+| `b112` | 20 | 7,54 | 6,53 | 1,16× | sí |
+| `b124` | 35 | 11,84 | 9,57 | 1,24× | sí |
+| `b136` | 2 | 0,64 | 0,54 | 1,19× | sí |
+| `b148` | 10 | 3,36 | 2,96 | 1,13× | sí |
+| `b160` | 7 | 0,97 | 0,86 | 1,12× | sí |
+| `b172` | 15 | 5,32 | 5,00 | 1,06× | sí |
+| `b184` | 16 | 6,40 | 5,76 | 1,11× | sí |
+| `b196` | 1 | 0,19 | 0,18 | 1,04× | sí |
+| **Total** | **534** | **131,08** | **111,71** | **1,17×** | **27/27** |
+
+En el NAS la mejora del OCR solo es de ~1,17× (en un PC de escritorio era ~1,4×): allí pesa más el backbone convolucional, que no cambia.
+
+**Página completa en el NAS** (8 páginas con detector e inpainting en la iGPU, traducción simulada de 1 s por página para no depender de la API; mismo contenedor desechable con `--device /dev/dri`; 2 corridas de cada modo):
+
+| Modo | Corrida 1 | Corrida 2 | Pico de memoria | Burbujas |
+|---|---|---|---|---|
+| Antes (`main`) | 134,8 s | 134,9 s | 2,8 GB | — |
+| OCR rápido, en serie (`MANGASCAN_SOLAPAR_OCR=0`) | 131,6 s | 119,8 s | 2,6 GB | idénticas |
+| OCR rápido + solapado con la iGPU (`auto`, OCR con 3 hilos) | 120,8 s | 126,3 s | 2,8 GB | idénticas |
+
+Ganancia de punta a punta: ~7-10 % (unos 135 s → 120-126 s para 8 páginas). El solapamiento no añade casi nada sobre el OCR rápido en serie con 4 CPU: la detección en la iGPU ya es corta y el OCR con 3 hilos es algo más lento. Se deja en `auto` porque libera un núcleo para el resto del NAS sin perder tiempo. El texto de las 35 burbujas es el mismo en los 6 resultados. La memoria no crece: la caché del decodificador ya no reserva 255 posiciones por haz.
 
 ---
 
@@ -174,6 +242,9 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
 | `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
+| `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU; `1` siempre; `0` nunca. |
+| `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
+| `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` | Hilos de inferencia en CPU. Iguálalos a las CPU asignadas y a los núcleos **físicos**: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)
@@ -291,6 +362,8 @@ Cubren la lógica pura, sin modelos de ML:
 - la resolución nativa,
 - la equivalencia exacta de la colocación de textos vectorizada,
 - que los módulos importan.
+
+`tests/test_ocr_rapido.py` comprueba que el beam search y el agrupado del OCR rápido dan exactamente lo mismo que el original (con pesos aleatorios, sin el checkpoint). Necesita torch y manga-image-translator, así que solo corre dentro de la imagen Docker o con el código de manga-image-translator en el `PYTHONPATH`; si faltan, se salta.
 
 La CI los ejecuta en cada PR.
 

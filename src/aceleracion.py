@@ -173,6 +173,11 @@ def activar_inpainting_gpu() -> bool:
     return True
 
 
+def en_gpu() -> dict[str, bool]:
+    """Qué fases corren ya en la iGPU (se activan al cargar el traductor)."""
+    return {"det": _estado["det_gpu"], "inp": _estado["inp_gpu"]}
+
+
 def resumen() -> str | None:
     if not (_estado["det_gpu"] or _estado["inp_gpu"]):
         return None
