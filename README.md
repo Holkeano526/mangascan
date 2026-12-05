@@ -66,7 +66,7 @@ Cada tomo pasa por tres fases:
 
 1. **Extracción (una vez).** `pdf_extractor.py` convierte cada página en PNG a la resolución de su imagen escaneada, con 250 DPI como techo. Los PDF de manga suelen ser una imagen por página; renderizarlos a DPI fijo los ampliaba hasta 6,8 veces sin ganar detalle.
 2. **Tubería página a página.** `orquestador.py` encadena tres etapas y mantiene hasta 3 páginas detectadas por delante del render. Orden: detectar N → lanzar la traducción de N → renderizar N‑2 → detectar N+1…
-   - **A · Detectar** (`detectar_pagina`): detección de texto (DBNet, en la iGPU), OCR (modelo `48px`, CPU) y agrupado de líneas en burbujas.
+   - **A · Detectar** (`detectar_lineas` + `leer_pagina`): detección de texto (DBNet, en la iGPU), OCR (modelo `48px`, CPU) y agrupado de líneas en burbujas. Con la detección en la iGPU, el OCR de cada página corre en un hilo aparte mientras la iGPU detecta la siguiente y borra el texto de las anteriores (ver [OCR en CPU](#ocr-en-cpu-ocr_rapidopy)).
    - **B · Traducir** (`traducir_pagina`): petición a DeepSeek en un hilo, para que la CPU no espere. Incluye reintentos con *backoff* ante `HTTP 429` y la validación anti-asiática.
    - **C · Renderizar** (`renderizar_pagina`): refinado de la máscara, borrado del texto original (inpainting AOT, en la iGPU) y dibujo del texto en español.
 3. **Ensamblaje (una vez).** `pdf_builder.py` comprime las páginas a JPEG y las cose con `img2pdf` en streaming. El PDF final queda en la Biblioteca de la web.
@@ -86,9 +86,10 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_openvino.py` | OCR `48px` con OpenVINO (encoder y paso del decodificador; el beam search sigue en Python), con vuelta a PyTorch. |
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
+| `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`), evaluar la cascada y comparar el OCR con PyTorch (`verificar_ocr_openvino.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`). |
 
 ---
 
@@ -113,6 +114,73 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
 | OCR con OpenVINO en CPU | mismo texto y color en todas las líneas: 313 en el NAS y 467 en un PC |
+| OCR rápido (`ocr_rapido.py`) | 521 líneas de 27 páginas con el mismo texto, la misma probabilidad (bit a bit) y los mismos colores (medido en el NAS) |
+
+### OCR en CPU (`ocr_rapido.py`)
+
+El OCR `48px` es la fase más lenta en páginas con mucho texto. Perfilado en CPU con 4 hilos, por página densa:
+
+| Parte | Peso antes | Qué se hizo |
+|---|---|---|
+| Backbone convolucional (ConvNeXt) sobre las líneas recortadas | ~50 % | Nada: es cálculo puro. `channels_last` dio lo mismo, y cambiar el lote cambia el texto (ver abajo). |
+| Atención cruzada del decodificador (beam search, 5 haces) | ~25 % | En **cada paso** se volvían a proyectar las claves y valores de toda la línea codificada (`k_proj`/`v_proj` + XPOS), y **5 veces**, una por haz, aunque la línea no cambia. Ahora se proyectan solo cuando cambian las filas del lote (tras el primer paso y cuando termina alguna línea), con la misma forma que el original: proyectar una sola copia por línea era más rápido, pero cambiaba bits de la probabilidad en lotes pequeños. |
+| Caché del decodificador | ~2 % | Reservaba 255 posiciones por haz y las copiaba enteras cada vez que una línea terminaba. Ahora crece con la secuencia. |
+| Agrupado previo de líneas (`_generate_text_direction`) | ~2-4 % | Comparaba todas las parejas con polígonos de shapely. Un prefiltro exacto descarta las parejas cuyas cajas ya están más lejos que el umbral (un polígono está dentro de su caja). |
+| Resto | | `torch.inference_mode` en lugar de `no_grad`. |
+
+Los parches repiten las mismas operaciones en el mismo orden, así que **el resultado es idéntico bit a bit** (texto, probabilidad y colores). Agrupar los 5 haces en una sola multiplicación era igual de rápido, pero cambiaba el último bit de 69 probabilidades: se descartó.
+
+**Solapamiento con la iGPU.** Con la detección en la iGPU, la CPU quedaba ociosa mientras la iGPU detectaba o borraba texto. Ahora el OCR de la página N corre en un hilo aparte mientras el hilo principal detecta la N+1 y renderiza las anteriores (inpainting en la iGPU). Por defecto el OCR usa entonces un hilo menos que el total (3 de 4) para dejar un núcleo al hilo principal y a los demás contenedores; con 3 hilos el OCR tarda algo más que con 4. Si la detección va en CPU no se solapa: detección y OCR se pelearían por los mismos núcleos.
+
+**Probado y descartado:**
+- **Tamaño de lote** (`max_chunk_size`, 16 líneas): el relleno de las líneas más cortas entra en el campo receptivo del backbone, así que cambiar el lote **cambia el texto** (con 8: 3 líneas distintas en 27 páginas; con 4: 8) sin ganar velocidad (8: −2 %, 4: +5 %). Se queda en 16.
+- **Ordenar las líneas por anchura**: el original ya lo hace.
+- Saltar la capa de salida (46 272 caracteres) de los haces terminados: exacto, pero solo ahorra el 0,7 % de las filas.
+
+**Tiempo de OCR por página**, antes → después (27 páginas reales: `a*` de un tomo en inglés, `b*` de uno en japonés). Medido en el NAS (i5-1135G7) en un contenedor desechable desde la imagen de `mangascan-ai` con `--cpus=4` y 4 hilos de PyTorch; mínimo de 2 repeticiones intercaladas original/rápido en el mismo proceso, comparando texto, probabilidad y colores de cada línea:
+
+| Página | Líneas detectadas | Antes (s) | Después (s) | Mejora | Texto idéntico |
+|---|---|---|---|---|---|
+| `a000` | 4 | 0,63 | 0,51 | 1,24× | sí |
+| `a001` | 39 | 5,33 | 4,53 | 1,18× | sí |
+| `a002` | 79 | 16,99 | 13,81 | 1,23× | sí |
+| `a003` | 73 | 10,41 | 8,70 | 1,20× | sí |
+| `a004` | 43 | 6,89 | 5,78 | 1,19× | sí |
+| `a005` | 32 | 4,74 | 4,08 | 1,16× | sí |
+| `a006` | 20 | 2,96 | 2,66 | 1,11× | sí |
+| `a007` | 7 | 0,81 | 0,73 | 1,11× | sí |
+| `a008` | 34 | 6,76 | 5,95 | 1,14× | sí |
+| `a009` | 8 | 7,10 | 5,50 | 1,29× | sí |
+| `b004` | 8 | 5,32 | 4,06 | 1,31× | sí |
+| `b016` | 13 | 3,94 | 3,56 | 1,11× | sí |
+| `b028` | 7 | 1,31 | 1,16 | 1,13× | sí |
+| `b040` | 12 | 3,39 | 3,00 | 1,13× | sí |
+| `b052` | 9 | 3,68 | 3,29 | 1,12× | sí |
+| `b064` | 9 | 3,38 | 2,86 | 1,18× | sí |
+| `b076` | 10 | 2,79 | 2,52 | 1,11× | sí |
+| `b088` | 19 | 7,80 | 7,02 | 1,11× | sí |
+| `b100` | 2 | 0,61 | 0,60 | 1,02× | sí |
+| `b112` | 20 | 7,54 | 6,53 | 1,16× | sí |
+| `b124` | 35 | 11,84 | 9,57 | 1,24× | sí |
+| `b136` | 2 | 0,64 | 0,54 | 1,19× | sí |
+| `b148` | 10 | 3,36 | 2,96 | 1,13× | sí |
+| `b160` | 7 | 0,97 | 0,86 | 1,12× | sí |
+| `b172` | 15 | 5,32 | 5,00 | 1,06× | sí |
+| `b184` | 16 | 6,40 | 5,76 | 1,11× | sí |
+| `b196` | 1 | 0,19 | 0,18 | 1,04× | sí |
+| **Total** | **534** | **131,08** | **111,71** | **1,17×** | **27/27** |
+
+En el NAS la mejora del OCR solo es de ~1,17× (en un PC de escritorio era ~1,4×): allí pesa más el backbone convolucional, que no cambia.
+
+**Página completa en el NAS** (8 páginas con detector e inpainting en la iGPU, traducción simulada de 1 s por página para no depender de la API; mismo contenedor desechable con `--device /dev/dri`; 2 corridas de cada modo):
+
+| Modo | Corrida 1 | Corrida 2 | Pico de memoria | Burbujas |
+|---|---|---|---|---|
+| Antes (`main`) | 134,8 s | 134,9 s | 2,8 GB | — |
+| OCR rápido, en serie (`MANGASCAN_SOLAPAR_OCR=0`) | 131,6 s | 119,8 s | 2,6 GB | idénticas |
+| OCR rápido + solapado con la iGPU (`auto`, OCR con 3 hilos) | 120,8 s | 126,3 s | 2,8 GB | idénticas |
+
+Ganancia de punta a punta: ~7-10 % (unos 135 s → 120-126 s para 8 páginas). El solapamiento no añade casi nada sobre el OCR rápido en serie con 4 CPU: la detección en la iGPU ya es corta y el OCR con 3 hilos es algo más lento. Se deja en `auto` porque libera un núcleo para el resto del NAS sin perder tiempo. El texto de las 35 burbujas es el mismo en los 6 resultados. La memoria no crece: la caché del decodificador ya no reserva 255 posiciones por haz.
 
 ---
 
@@ -205,6 +273,20 @@ Imprime los segundos por página de cada modo y las líneas cuyo texto cambia re
 
 Por todo eso, `AUTO` usa la CPU. "Régimen estable" es el mejor tiempo de 2 repeticiones; el resto, una sola pasada.
 
+**Frente al OCR rápido en PyTorch** ([`ocr_rapido.py`](#ocr-en-cpu-ocr_rapidopy)). La tabla anterior compara con el PyTorch original. Con `ocr_rapido.py`, PyTorch ya es más rápido, así que OpenVINO gana menos. Se midió en el NAS con 10 páginas (310 líneas), en las mismas condiciones (`--cpus=2`, mejor de 2 repeticiones):
+
+| OCR 48px | s/página | Texto distinto |
+|---|---|---|
+| PyTorch con `ocr_rapido.py` | 4,28 | — |
+| **OpenVINO CPU** (`AUTO`) | **3,75** (1,14×) | **0** (y 0 colores) |
+
+Las dos mejoras conviven:
+
+- `ocr_rapido.py` cambia el método de la clase.
+- OpenVINO sustituye ese método en el modelo ya cargado, y si un lote falla, ese lote vuelve al método rápido de PyTorch.
+- La red de OpenVINO se compila al cargar el OCR, cuando el orquestador ya decidió si solapa el OCR con la iGPU (`MANGASCAN_SOLAPAR_OCR`). Por eso usa los mismos hilos que el OCR de PyTorch: `MANGASCAN_OCR_HILOS`, o uno menos que el total al solapar.
+- Con `MANGASCAN_OCR` distinto de `48px`, OpenVINO no actúa.
+
 En un PC con Ryzen 7 5700X (4 hilos), 10 páginas con 310 líneas pasaron de 41,7–44,9 s a 23,9–28,4 s, también con 0 diferencias.
 
 > **Aviso de OpenVINO 2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
@@ -224,9 +306,13 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Nombre del modelo (antes `deepseek-v4-flash`, que DeepSeek ya solo redirige). |
 | `MANGASCAN_DETECTOR` | `auto` | `auto` (iGPU → cascada INT8 → PyTorch), `gpu`, `cascada` o `pytorch`. |
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
-| `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px`: `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
+| `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px` (solo ese modelo): `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
+| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
+| `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU; `1` siempre; `0` nunca. |
+| `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
+| `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` | Hilos de inferencia en CPU. Iguálalos a las CPU asignadas y a los núcleos **físicos**: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)
@@ -246,6 +332,57 @@ Edita la constante `SYSTEM_PROMPT` en `src/translator_engine.py`: tono, honoríf
 ### Sensibilidad de la detección
 
 Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detector.text_threshold` y `cfg.detector.box_threshold`. La configuración se comparte entre detección y render, así que solo hay que cambiarla en un sitio. Más detalles en la [documentación de manga-image-translator](https://github.com/zyddnys/manga-image-translator).
+
+### Modelos de OCR
+
+`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator:
+
+| Valor | Qué es |
+|---|---|
+| `48px` (por defecto) | Modelo autorregresivo propio de manga-image-translator: japonés, coreano, inglés y algo de chino. |
+| `48px_ctc` | Variante CTC del anterior (modelo antiguo). |
+| `32px` | Primer modelo de manga-image-translator, más pequeño. |
+| `mocr` | [manga-ocr](https://github.com/kha-white/manga-ocr) (solo **japonés**). Además ejecuta el `48px` para sacar los colores del texto, así que siempre es más lento que él. Descarga unos 450 MB de Hugging Face la primera vez. |
+
+Los modelos que faltan se descargan solos en `/config/models` la primera vez que se usan. Un valor desconocido no rompe el arranque: se avisa en el log y se usa `48px`.
+
+**Comparativa (diciembre de 2026).** Se midió con `tools/bench_ocr.py` en el NAS (i5-1135G7), en un contenedor desechable con `--cpus=2` y `OMP_NUM_THREADS=2`. Se compara solo el OCR: la detección es la misma para los cuatro modelos y no cuenta en el tiempo.
+
+*Manga japonés, 16 páginas (157 líneas detectadas):*
+
+| Modelo | OCR s/página | ms/línea | Líneas leídas | Errores de lectura (revisión manual) | Calidad |
+|---|---|---|---|---|---|
+| **`48px`** | **3,5** | **352** | 155/157 | 2 SFX a mano leídos como basura, 2 kana pequeños | ✅ La mejor en diálogo |
+| `48px_ctc` | 34,9 | 3554 | 153/157 | ~5 kanji/kana mal leídos (苔→苦, 饗→響) | ⚠️ Peor que `48px` en todo |
+| `32px` | 32,9 | 3349 | 150/157 | ~8 errores y **3 líneas de diálogo perdidas** | ❌ |
+| `mocr` | 9,3 | 948 | 157/157 | 3 errores en diálogo y títulos limpios, 1 texto inventado sobre el dibujo; acierta 3 SFX a mano que `48px` no lee | ⚠️ Mejor solo en onomatopeyas |
+
+*Manga en inglés (con algunas viñetas en japonés), 11 páginas (314 líneas detectadas):*
+
+| Modelo | OCR s/página | ms/línea | Líneas leídas | Calidad |
+|---|---|---|---|---|
+| **`48px`** | **8,6** | **300** | 302/314 | ✅ Lee bien inglés y japonés en la misma página |
+| `48px_ctc` | 75,8 | 2656 | 281/314 | ❌ Se salta casi todo el japonés de la página bilingüe |
+| `32px` | 63,1 | 2209 | 289/314 | ❌ Añade letras sueltas al final (`PREPARING FORF`) |
+| `mocr` | 23,1 | 809 | 314/314 | ❌ Solo sabe japonés: devuelve el inglés sin espacios y con letras cambiadas, y se inventa frases en japonés |
+
+**Recomendación: dejar `48px`.** Es el más rápido en el NAS y el que mejor lee los diálogos en los dos idiomas. `mocr` puede servir para un manga japonés con muchas onomatopeyas escritas a mano, a cambio de tardar unas 2,7 veces más en el OCR. `32px` y `48px_ctc` no aportan nada en ningún caso.
+
+En el NAS, `32px` y `48px_ctc` fueron unas 10 veces más lentos que `48px`. En un PC con 4 hilos libres la diferencia era mucho menor: `32px` incluso fue un 40 % más rápido que `48px`, aunque leyó peor. Ese salto con 2 CPU no se investigó porque la calidad ya los descarta.
+
+**Repetir la medición** con otras páginas (no traduce ni gasta API):
+
+```bash
+python tools/bench_ocr.py --pdf manga.pdf --paginas 10,30,50-52 \
+    --modelos 48px,48px_ctc,32px,mocr --repeticiones 2 --salida bench_ocr/
+```
+
+Deja en `bench_ocr/` estos archivos:
+- `resumen.md`: la tabla de tiempos y métricas automáticas (líneas vacías, basura, escritura y parecido con la referencia);
+- `lineas.tsv`: lo que leyó cada modelo en cada caja, para revisarlo a mano;
+- `resultados.json`: todo en bruto.
+
+Con `--resumir bench_ocr/resultados.json` se rehace el resumen sin volver a ejecutar nada.
 
 ---
 
@@ -294,6 +431,8 @@ Cubren la lógica pura, sin modelos de ML:
 - la equivalencia exacta de la colocación de textos vectorizada,
 - que los módulos importan,
 - la elección de dispositivo del OCR y su vuelta a PyTorch.
+
+`tests/test_ocr_rapido.py` comprueba que el beam search y el agrupado del OCR rápido dan exactamente lo mismo que el original (con pesos aleatorios, sin el checkpoint). Necesita torch y manga-image-translator, así que solo corre dentro de la imagen Docker o con el código de manga-image-translator en el `PYTHONPATH`; si faltan, se salta.
 
 La CI los ejecuta en cada PR.
 

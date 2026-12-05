@@ -7,7 +7,7 @@ o color distinto y las muestra.
 
     python tools/verificar_ocr_openvino.py tomo.pdf --paginas 3-12 --modos torch,CPU,GPU,GPU:f16
 
-Modos: torch (original), CPU (OpenVINO CPU), GPU (iGPU, FP32), GPU:f16 (iGPU, FP16).
+Modos: torch (PyTorch con ocr_rapido.py, como en producción), CPU (OpenVINO CPU), GPU (iGPU, FP32), GPU:f16 (iGPU, FP16).
 
 En el NAS (Tiger Lake), en un contenedor APARTE que no toca el servicio. Necesita /dev/dri
 y el grupo render para la GPU, y los IR generados con tools/convertir_ocr_openvino.py:
@@ -80,6 +80,11 @@ async def main() -> None:
     from manga_translator.ocr.model_48px import Model48pxOCR
 
     from src.ocr_openvino import OCR48OpenVINO, beam_search
+    from src.ocr_rapido import aplicar as aplicar_ocr_rapido
+
+    # La referencia "torch" es el PyTorch de producción: el beam search rápido de
+    # ocr_rapido.py (mismo texto bit a bit que el original). MANGASCAN_OCR_RAPIDO=0 lo quita.
+    aplicar_ocr_rapido()
 
     paginas = cargar_paginas(a.entrada, a.paginas)
     print(f"{len(paginas)} páginas; dispositivos OpenVINO: {ov.Core().available_devices}", flush=True)

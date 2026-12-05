@@ -23,6 +23,8 @@ services:
       # de las librerías ML (PyTorch/OpenMP) al evitar saltos de hilo entre núcleos.
       - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
       - MKL_NUM_THREADS=${MKL_NUM_THREADS:-4}
+      # Modelo de OCR: 48px (por defecto), 48px_ctc, 32px o mocr (ver README)
+      - MANGASCAN_OCR=${MANGASCAN_OCR:-48px}
     volumes:
       # Datos de entrada (PDFs a subir) y salida (Traducciones y logs temporales)
       - ./data:/app/data

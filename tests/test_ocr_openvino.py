@@ -30,3 +30,24 @@ def test_retroceso_si_faltan_modelos(monkeypatch, tmp_path):
     import openvino as ov
     monkeypatch.setattr("src.aceleracion.core", lambda: ov.Core())
     assert o._crear_red() is None
+
+
+def test_sin_modelos_no_parchea(monkeypatch, tmp_path):
+    """Sin IR, activar() no toca Model48pxOCR (sigue el PyTorch de ocr_rapido)."""
+    pytest.importorskip("openvino")
+    mit = pytest.importorskip("manga_translator.ocr.model_48px")
+    monkeypatch.setenv("MANGASCAN_OCR_DEVICE", "AUTO")
+    monkeypatch.setattr(o, "_dir_modelos", lambda: tmp_path)
+    carga = mit.Model48pxOCR._load
+    assert o.activar() is False
+    assert mit.Model48pxOCR._load is carga
+
+
+def test_hilos_como_ocr_rapido(monkeypatch):
+    """OpenVINO CPU usa los hilos del OCR de PyTorch (p. ej. uno menos al solapar)."""
+    from src import ocr_rapido
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setattr(ocr_rapido, "_hilos", 0)
+    assert o._hilos_cpu() == 4
+    monkeypatch.setattr(ocr_rapido, "_hilos", 3)
+    assert o._hilos_cpu() == 3

@@ -50,6 +50,19 @@ def modo() -> str:
     return m if m in ("AUTO", "GPU", "CPU", "TORCH") else "AUTO"
 
 
+def _hilos_cpu() -> int:
+    """Hilos del OCR en CPU: los mismos que el OCR de PyTorch (ocr_rapido: MANGASCAN_OCR_HILOS,
+    o uno menos que el total si el orquestador solapa el OCR con la iGPU); si no, OMP_NUM_THREADS."""
+    try:
+        from .ocr_rapido import hilos
+        if hilos() > 0:
+            return hilos()
+    except Exception:
+        pass
+    h = os.environ.get("OMP_NUM_THREADS", "").strip()
+    return int(h) if h.isdigit() and int(h) > 0 else 0
+
+
 def _dir_modelos():
     from .aceleracion import DIR_MODELOS
     return DIR_MODELOS
@@ -73,10 +86,9 @@ class OCR48OpenVINO:
             # muchas llamadas con formas distintas, un paso devolvía basura (haces que nunca
             # terminan, texto vacío). Sin esa caché el resultado coincide con PyTorch.
             cfg["CPU_RUNTIME_CACHE_CAPACITY"] = 0
-            # Mismos hilos que PyTorch (OMP_NUM_THREADS = CPU asignadas al contenedor)
-            hilos = os.environ.get("OMP_NUM_THREADS", "").strip()
-            if hilos.isdigit() and int(hilos) > 0:
-                cfg["INFERENCE_NUM_THREADS"] = int(hilos)
+            hilos = _hilos_cpu()
+            if hilos:
+                cfg["INFERENCE_NUM_THREADS"] = hilos
         faltan = [n for n in ("ocr48_enc", "ocr48_paso") if not (d / f"{n}.xml").exists() or not (d / f"{n}.bin").exists()]
         if faltan:
             raise FileNotFoundError(f"faltan modelos {faltan} en {d}")
@@ -282,26 +294,45 @@ def _crear_red():
 
 
 def activar() -> bool:
-    """Hace que Model48pxOCR use OpenVINO tras cargar sus pesos. False si sigue en PyTorch."""
+    """Hace que Model48pxOCR use OpenVINO tras cargar sus pesos. False si sigue en PyTorch.
+
+    La red se compila al cargar el OCR (primera página), no aquí: para entonces el
+    orquestador ya decidió si solapa el OCR con la iGPU y cuántos hilos le deja
+    (ocr_rapido.hilos()), y OpenVINO usa los mismos. Si no compila, sigue PyTorch, que
+    con ocr_rapido.aplicar() es el beam search rápido de ocr_rapido.py.
+    """
     if _estado["activo"]:
         return True
     if modo() == "TORCH":
         return False
     try:
+        import openvino  # noqa: F401
         from manga_translator.ocr.model_48px import Model48pxOCR
     except Exception as e:
-        logger.warning(f"OCR 48px: no parcheable ({e})")
+        logger.info(f"OCR 48px: OpenVINO no disponible ({e}); sigue en PyTorch")
         return False
-    red = _crear_red()
-    if red is None:
+    d = _dir_modelos()
+    if not all((d / f"{n}.{ext}").exists() for n in ("ocr48_enc", "ocr48_paso") for ext in ("xml", "bin")):
+        logger.info(f"OCR 48px: sin modelos OpenVINO en {d}; sigue en PyTorch")
         return False
     carga_original = Model48pxOCR._load
+    red_compilada = []  # [red] o [None] tras el primer intento
 
     async def _load(self, device):
         await carga_original(self, device)
         modelo = self.model
         if getattr(modelo, "_mangascan_ov", False) or getattr(self, "use_gpu", False):
             return  # ya parcheado, o usa CUDA/MPS: se deja como está
+        if not red_compilada:
+            red_compilada.append(_crear_red())
+            if red_compilada[0] is not None:
+                _estado["dispositivo"] = red_compilada[0].dispositivo
+                logger.info(f"OCR 48px: OpenVINO {red_compilada[0].dispositivo}"
+                            + (f", {_hilos_cpu()} hilos" if red_compilada[0].dispositivo == "CPU" and _hilos_cpu() else ""))
+        red = red_compilada[0]
+        if red is None:
+            return
+        # Vuelta atrás: el método de la clase, que ocr_rapido.aplicar() ya cambió por el rápido
         original = modelo.infer_beam_batch_tensor
 
         def infer_ov(img, img_widths, beams_k=5, start_tok=1, end_tok=2, pad_tok=0, max_finished_hypos=2, max_seq_length=384):
@@ -321,13 +352,13 @@ def activar() -> bool:
         modelo._mangascan_ov = True
 
     Model48pxOCR._load = _load
-    _estado.update(activo=True, dispositivo=red.dispositivo)
-    logger.info(f"OCR 48px: OpenVINO {red.dispositivo}")
+    _estado.update(activo=True, dispositivo=None)
+    logger.info("OCR 48px: OpenVINO preparado (se compila al cargar el OCR)")
     return True
 
 
 def resumen() -> str | None:
-    if not _estado["activo"]:
+    if not _estado["activo"] or _estado["dispositivo"] is None:
         return None
     media = f"{_estado['t'] / _estado['lotes']:.2f}s/lote" if _estado["lotes"] else "sin uso"
     return f"OCR OpenVINO {_estado['dispositivo']}: {media}, {_estado['fallos']} fallo(s) con vuelta a PyTorch"
