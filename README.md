@@ -524,6 +524,50 @@ NNCF no viene en la imagen: `pip install --target /ruta/nncf nncf`, y después s
 
 Ni las peticiones asíncronas ni las formas estáticas tienen sentido aquí. El *beam search* encadena los pasos, y cada uno necesita el resultado del anterior. Las formas (ancho de línea, número de haces vivos, longitud de la caché) cambian en cada llamada. El relleno sobrante del encoder lo recorta otra rama (beam search y lotes), y ese ahorro se suma a este. Con `MANGASCAN_OCR_MODELOS`, los modos `CPU@...` del verificador y las propiedades `enc.X`/`paso.X` se pueden repetir estas pruebas con otras versiones de OpenVINO.
 
+### Decodificación del OCR (`ocr_decodificacion.py`)
+
+El *beam search* del OCR `48px` con OpenVINO pasa por `src/ocr_decodificacion.py`. Antes de optimizar se perfiló en el NAS (`tools/bench_decodificacion.py --perfil`, contenedor desechable con `--cpus=2`, OpenVINO CPU como en producción):
+
+| Parte | 10 págs. en japonés (170 líneas) | 6 págs. en español (277 líneas) |
+|---|---|---|
+| Encoder (ConvNeXt + transformer) | 51,3 s (85 %) | 45,8 s (78 %) |
+| Paso del decodificador en OpenVINO | 8,4 s (14 %), 34 ms/paso | 12,8 s (22 %), 53 ms/paso |
+| Python del *beam search* y armado de lotes | 0,4 s (<1 %) | 0,4 s (<1 %) |
+
+**El bucle en Python no es el cuello de botella**: aunque fuera gratis, el OCR solo iría un 1 % más rápido. Dentro del paso, lo caro es la capa de salida (46 272 caracteres) para cada haz y cada carácter. Y el encoder cuesta en el NAS lo mismo por columna con lote o sin él (1 línea de 512 px: 0,35 s; 4: 1,3 s; 16: 5,1 s): el lote de 16 no ahorra nada, solo evita llamadas.
+
+**Sin pérdida (activado):**
+- *Beam search* con el historial de tokens en numpy y sin conversiones torch↔numpy por paso. El top-k entre haces sigue en torch para resolver los empates igual. Texto, probabilidad y colores **idénticos bit a bit**. No acelera de forma medible (el Python era <1 %), pero deja el bucle listo para las opciones de abajo.
+- **Menos relleno en el encoder.** manga-image-translator rellena las 16 líneas del lote hasta la más ancha: en las páginas en japonés medidas, solo el 58 % de las columnas que entran al encoder son texto. Ahora cada línea se codifica solo hasta `ancho + 320 px`, en sublotes de anchos parecidos. 320 px es más que el campo receptivo del backbone (~290 px), el transformer enmascara el relleno y se pasan las mismas tablas de posición (XPOS) que con el lote entero, así que el cálculo es el mismo: **0 líneas distintas, ni un bit de probabilidad ni de color** en las 447 líneas. La ganancia medida es pequeña (1 % en japonés, nada en español), porque casi todas las líneas están a menos de 320 px de la más ancha de su lote. Ayuda en lotes que mezclan líneas muy cortas y muy largas. `MANGASCAN_OCR_MARGEN=0` vuelve al lote entero.
+
+**Con pérdida (desactivado por defecto).** Mejor tiempo de 2 repeticiones, mismos lotes, en las mismas condiciones. Las columnas *texto/prob/color* cuentan las líneas distintas del `main` actual (prob y color solo cuando el texto coincide):
+
+| Opción | Japonés: s/pág. | Texto distinto | Español: s/pág. | Texto distinto |
+|---|---|---|---|---|
+| `main` (5 haces, lote entero) | 5,90 | — | 8,93 | — |
+| Margen 320 px (por defecto) | 5,85 | 0 (0 prob, 0 color) | 9,04 | 0 (0 prob, 0 color) |
+| `MANGASCAN_OCR_MARGEN=160` | 5,26 (1,12×) | 0 (78 prob) | 8,97 | 0 (9 prob) |
+| `MANGASCAN_OCR_MARGEN=64` | 4,74 (1,25×) | 2 | — | — |
+| `MANGASCAN_OCR_HACES=3` | 5,17 (1,14×) | 6 | 8,45 (1,06×) | 12 |
+| `MANGASCAN_OCR_HACES=1` (greedy) | 5,37 (1,10×) | 14 | 7,92 (1,13×) | 26 |
+| `MANGASCAN_OCR_GREEDY=0.9` | 5,82 | 0 | 8,83 | 7 |
+
+- Con un margen menor que el campo receptivo, las últimas columnas de cada línea ven el borde del lote en otro sitio. Con 160 px no cambió ningún texto, pero sí bits de la probabilidad; con 64 px cambian líneas (`HWZJ` → `HW2J`, `|` → `ー`).
+- Menos haces cambia bastantes líneas. Muchos cambios son de puntos suspensivos (`ya..` → `ya...`) y algunos parecen mejores (`VER A M` → `VER A MI`), pero otros son peores (`Vamos a` → `Vawios a` con greedy). No es una mejora clara, y ahorra poco porque el encoder pesa mucho más que el decodificador.
+- `MANGASCAN_OCR_GREEDY=U` decodifica el lote en greedy y repite con 5 haces solo las líneas con probabilidad < U, reutilizando la salida del encoder. Apenas ahorra: muchas líneas quedan por debajo de 0,9 y se decodifican dos veces.
+- `MANGASCAN_OCR_HACES` vale también para PyTorch (`MANGASCAN_OCR_DEVICE=TORCH`). `MANGASCAN_OCR_GREEDY` y el margen solo actúan con OpenVINO. En PyTorch, recortar el relleno cambiaría el resultado: las posiciones XPOS de la memoria van centradas en el ancho del lote, y la consulta del decodificador no, así que cambiar el ancho cambia la distancia relativa entre ambas. Esto explica también por qué cambiar el tamaño de lote cambia el texto.
+
+**Probado y descartado:**
+- **Lote menguante.** Retirar las líneas que terminan ya lo hacía el código anterior. Retirar también los haces terminados de una línea viva ahorra menos del 1 % de las filas y cambia la forma de las multiplicaciones.
+- **Parar antes** cuando los haces vivos ya no pueden ganar: el original decide en cuanto 2 de los 5 haces terminan, y el elegido puede ser un haz sin terminar, así que parar antes cambiaría el resultado.
+- **Preasignar la caché de claves/valores.** OpenVINO necesita la entrada contigua, así que habría que copiarla igual en cada paso. Además, ese coste está dentro del <1 % de Python.
+
+Para repetir la medición (cada corrida, con `flock` y sin trabajos en curso):
+
+```bash
+docker run --rm --name bench-dec --cpus 2 --memory 4g --cpu-shares 512 --user 1000:100   -e HOME=/tmp -e OMP_NUM_THREADS=2 -e MANGASCAN_OCR_HILOS=2   -v /datos/appdata/mangascan/config:/config -v /datos/src/mangascan:/src:ro -v /ruta/del/pdf:/pdf:ro   --entrypoint python mangascan-ai:latest /src/tools/bench_decodificacion.py /pdf/tomo.pdf --paginas 3-12   --variantes ov,ov-nuevo,ov-nuevo:m160,ov-nuevo:h3 --repeticiones 2 --perfil ov-nuevo
+```
+
 ### Imagen congelada (despliegue en NAS)
 
 La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerfile` la fija al commit `95227a2b`, y el despliegue del NAS usa `Dockerfile.nas` sobre una imagen base ya construida y probada (`mangascan-ai:base-20260817`), a la que solo añade capas.
@@ -551,6 +595,9 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_ETAPA_RAPIDA` | `1` | `0` quita los parches de `ocr_etapa.py` (colores, agrupado en burbujas, líneas degeneradas). Mismo resultado, algo más lento. |
 | `MANGASCAN_DET_BILATERAL` | — | `reducido`: filtro bilateral del detector tras reducir la página. ~1,5 s menos por página de más de 2048 px, pero **cambia el texto de ~7 % de las burbujas**. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
+| `MANGASCAN_OCR_MARGEN` | `320` | Relleno (px) a la derecha de cada línea al codificar con OpenVINO. 320 da el mismo resultado bit a bit que el lote entero; `0` vuelve al lote entero. Por debajo de 320 es más rápido, pero puede cambiar texto. Ver [Decodificación del OCR](#decodificación-del-ocr-ocr_decodificacionpy). |
+| `MANGASCAN_OCR_HACES` | `5` | Haces del *beam search* (1 = greedy). Con menos de 5 es más rápido, pero **cambia texto**. |
+| `MANGASCAN_OCR_GREEDY` | — | Umbral (p. ej. `0.9`): greedy y *beam search* solo para las líneas con menos confianza (OpenVINO). **Cambia texto**. |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `auto` | Hilos de inferencia en CPU. Sin definir o `auto`: min(CPU del contenedor, núcleos físicos), leyendo la cuota de `cpus:` del cgroup (`src/recursos.py`). Un número mayor que las CPU del contenedor se baja a esas CPU con un aviso: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)
