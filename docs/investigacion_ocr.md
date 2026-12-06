@@ -228,7 +228,7 @@ PP-OCR da la probabilidad de **cada carácter**, y en todos esos errores hay alg
 | Coreano, 8 | 14,8 s | 18,2 s (+23 %) | 59 de 62 |
 
 - **Japonés:** desaparecen todos los errores de la tabla de arriba, y también 発んでく (飛んでく), 人れて (入れて) y アこジ (アンジ) del `48px`. Las diferencias que quedan son de signos (⁉ / ！？, ７ / 7, ～ / 〜), alargamientos (アリーー / アリー) y ミュ / ミユ. Además lee bien それじゃん, それに… y みたいな, que el `48px` cortaba o leía mal.
-- **Español:** lee mejor las tildes (PODRÍA, PELÍCULAS) y 3 globos que el `48px` se saltaba. Algún error nuevo: VOLADORO (VOLADOR O).
+- **Español:** lee mejor las tildes (PODRÍA, PELÍCULAS) y 3 globos que el `48px` se saltaba. PP-OCR a veces no emite el espacio entre dos palabras (VOLADOR" O → VOLADORO, QUE ESTO → QUEESTO), aunque le da algo de probabilidad en el hueco (0,11–0,46). Por eso, entre dos caracteres con alguno latino, se inserta un espacio si su probabilidad en el hueco es ≥ 0,1 (`UMBRAL_ESPACIO`). En 24 páginas arregla VOLADOR" O, QUE ESTO y NO ES sin cambiar nada más; el japonés sale idéntico.
 - **Coreano:** casi todo pasa por el `48px`, así que no gana tiempo: se pierde ~0,4 s por página en leerlo antes con PP-OCR. Hay 3 diferencias menores (♯ / 井, un «뒷…» perdido y un espacio). Para manhwa coreano conviene seguir con `48px`.
 - En la prueba, ~23 % de las líneas japonesas pasaron por el `48px`.
 

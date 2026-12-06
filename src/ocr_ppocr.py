@@ -66,6 +66,11 @@ ANCHO_MIN = 320      # relación 320/48 de la configuración de PaddleOCR
 ANCHO_MAX = 3200
 LOTE = 8
 UMBRAL_PROB = 0.2    # el mismo que usa el 48px (config.prob)
+# Espacio perdido en texto latino: PP-OCR a veces no emite el espacio entre dos
+# palabras aunque le da algo de probabilidad en los fotogramas del hueco
+# (VOLADOR" O -> 0,11; QUE ESTO -> 0,46). Con >= esto se inserta. En 284 líneas
+# en español no hubo falsos positivos salvo en una onomatopeya ilegible.
+UMBRAL_ESPACIO = 0.1
 
 
 def _dir_modelos() -> Path:
@@ -112,14 +117,17 @@ def decodificar_ctc_detalle(probs: np.ndarray, chars: list[str]) -> tuple[str, f
     """CTC voraz sobre [T, C] (ya en softmax). Devuelve (texto, prob media, prob mínima).
 
     La media y la mínima son de los caracteres que quedan tras quitar los
-    espacios de los extremos.
+    espacios de los extremos. Entre dos caracteres con alguno latino, si el
+    espacio tiene prob >= UMBRAL_ESPACIO en los fotogramas del hueco, se
+    inserta (no cuenta para la media ni la mínima). El japonés no lleva espacios.
     """
     ind = probs.argmax(-1)
     mx = probs.max(-1)
-    pares, prev = [], -1
+    esp = len(chars) - 1 if chars and chars[-1] == " " else None
+    pares, prev = [], -1   # (carácter, prob, fotograma)
     for t, c in enumerate(ind):
         if c != prev and c != 0 and c < len(chars):
-            pares.append((chars[c], float(mx[t])))
+            pares.append((chars[c], float(mx[t]), t))
         prev = c
     while pares and pares[0][0].isspace():
         pares.pop(0)
@@ -127,8 +135,20 @@ def decodificar_ctc_detalle(probs: np.ndarray, chars: list[str]) -> tuple[str, f
         pares.pop()
     if not pares:
         return "", 0.0, 0.0
-    confs = [p for _, p in pares]
-    return "".join(ch for ch, _ in pares), float(np.mean(confs)), float(min(confs))
+    confs = [p for _, p, _ in pares]
+    texto = [pares[0][0]]
+    for (c1, _, f1), (c2, _, f2) in zip(pares, pares[1:]):
+        if (esp is not None and f2 > f1 + 1 and not c1.isspace() and not c2.isspace()
+                and (_latino(c1) or _latino(c2))
+                and float(probs[f1 + 1:f2, esp].max()) >= UMBRAL_ESPACIO):
+            texto.append(" ")
+        texto.append(c2)
+    return "".join(texto), float(np.mean(confs)), float(min(confs))
+
+
+def _latino(c: str) -> bool:
+    """Letra o cifra latina (ASCII o con tilde/diéresis)."""
+    return (c.isascii() and c.isalnum()) or ("À" <= c <= "ɏ")
 
 
 def decodificar_ctc(probs: np.ndarray, chars: list[str]) -> tuple[str, float]:
