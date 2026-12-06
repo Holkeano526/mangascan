@@ -308,7 +308,8 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
 | `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px` (solo ese modelo): `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
-| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
+| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px`, `mocr` o `ppocr_manga`. Ver [Modelos de OCR](#modelos-de-ocr). |
+| `MANGASCAN_PPOCR_DIR` | `/config/models/ppocr` | Carpeta del modelo de `MANGASCAN_OCR=ppocr_manga` (se descarga solo). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU; `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
@@ -335,7 +336,7 @@ Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detecto
 
 ### Modelos de OCR
 
-`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator:
+`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator, o `ppocr_manga`:
 
 | Valor | Qué es |
 |---|---|
@@ -343,6 +344,7 @@ Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detecto
 | `48px_ctc` | Variante CTC del anterior (modelo antiguo). |
 | `32px` | Primer modelo de manga-image-translator, más pequeño. |
 | `mocr` | [manga-ocr](https://github.com/kha-white/manga-ocr) (solo **japonés**). Además ejecuta el `48px` para sacar los colores del texto, así que siempre es más lento que él. Descarga unos 450 MB de Hugging Face la primera vez. |
+| `ppocr_manga` | [PP-OCRv6 small ajustado a manga](https://huggingface.co/fumetodev/PP-OCRv6_small_rec_manga_ONNX) (21 MB, solo **japonés**), en OpenVINO CPU. **~9 veces más rápido** que el `48px` y lee igual el diálogo impreso, pero no es idéntico: en texto diminuto o a mano falla algo más (69 de 79 líneas iguales en la prueba). Los colores se estiman de los píxeles. No sirve para coreano. Ver [docs/investigacion_ocr.md](docs/investigacion_ocr.md). |
 
 Los modelos que faltan se descargan solos en `/config/models` la primera vez que se usan. Un valor desconocido no rompe el arranque: se avisa en el log y se usa `48px`.
 
