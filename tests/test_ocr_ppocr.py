@@ -137,3 +137,27 @@ def test_umbral_mixto_configurable(monkeypatch):
 def test_modelo_ocr_acepta_ppocr_mixto():
     from src.translator_engine import modelo_ocr
     assert modelo_ocr("ppocr_mixto") == "ppocr_mixto"
+
+
+def _con_hueco(chars, a, b, p_espacio):
+    """[A, blanco, B] con el espacio a p_espacio en el fotograma del hueco."""
+    m = _probs([chars.index(a), 0, chars.index(b)], clases=len(chars))
+    m[1] = 0.0
+    m[1, 0] = 1 - p_espacio
+    m[1, len(chars) - 1] = p_espacio
+    return m
+
+
+def test_ctc_inserta_espacio_perdido_en_latino():
+    chars = ["<blank>", "R", '"', "O", "あ", "い", " "]
+    texto, media, minima = ocr_ppocr.decodificar_ctc_detalle(_con_hueco(chars, '"', "O", 0.11), chars)
+    assert texto == '" O'
+    assert minima == pytest.approx(0.9)            # el espacio insertado no cuenta
+    texto, *_ = ocr_ppocr.decodificar_ctc_detalle(_con_hueco(chars, "R", "O", 0.05), chars)
+    assert texto == "RO"                           # por debajo del umbral, nada
+
+
+def test_ctc_no_inserta_espacios_en_japones():
+    chars = ["<blank>", "あ", "い", " "]
+    texto, *_ = ocr_ppocr.decodificar_ctc_detalle(_con_hueco(chars, "あ", "い", 0.4), chars)
+    assert texto == "あい"
