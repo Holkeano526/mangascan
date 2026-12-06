@@ -89,7 +89,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`). |
 
 ---
 
@@ -289,7 +289,63 @@ Las dos mejoras conviven:
 
 En un PC con Ryzen 7 5700X (4 hilos), 10 páginas con 310 líneas pasaron de 41,7–44,9 s a 23,9–28,4 s, también con 0 diferencias.
 
-> **Aviso de OpenVINO 2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
+> **Aviso de OpenVINO 2026.4/2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. Se reprodujo también con la 2026.4.1 de la imagen del NAS. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
+
+#### Acelerar las redes del OCR en CPU: INT8 y ajustes de OpenVINO
+
+Se midió en el NAS qué parte del OCR en OpenVINO pesa más y qué se puede acelerar sin cambiar el texto. `tools/verificar_ocr_openvino.py` desglosa ahora el tiempo de cada red. En 10 páginas en japonés con `--cpus 2`, **el encoder se lleva el ~88 % del tiempo** (≈55 s de ≈62 s), el paso del decodificador ≈8 s, y el Python del *beam search* casi nada.
+
+**Por defecto (sin pérdida): `share_inputs`.** OpenVINO copiaba en cada llamada todas las entradas de numpy. En el paso del decodificador eso son decenas de MB por carácter (la memoria del encoder y la caché de claves y valores). Ahora las lee sin copiar. Da el mismo texto y el mismo color en todas las líneas, y ahorra un ~5–7 %. `MANGASCAN_OCR_COMPARTIR=0` vuelve a copiar.
+
+**Opcional (cambia algo de texto): encoder en INT8.** `tools/cuantizar_ocr_openvino.py` cuantiza con NNCF calibrando con líneas reales de manga (24 páginas de los dos tomos, distintas de las de la prueba). El encoder en INT8 lee el OCR **~2 veces más rápido**, pero cambia ~8 % de las líneas. Está **desactivado**: solo se usa con `MANGASCAN_OCR_MODELOS`.
+
+Medido en el NAS (i5-1135G7, OpenVINO 2026.4.1) en contenedores desechables, sin trabajos en curso, con espera hasta < 80 °C antes de cada tanda y el mejor tiempo de 2 repeticiones. Solo el OCR, sin detección. La referencia es OpenVINO FP32, que da el mismo texto que PyTorch en las 447 líneas:
+
+| OCR 48px, s/página | JA, 10 págs. (170 líneas), 2 CPU | ES, 6 págs. (277 líneas), 2 CPU | JA, 4 CPU | Líneas con texto distinto |
+|---|---|---|---|---|
+| PyTorch con `ocr_rapido.py` | 8,25–9,67 | 11,93 | 7,92 | 0 |
+| OpenVINO FP32, antes (copia las entradas) | 6,26–6,60 | 8,99 | 5,07 | 0 |
+| **OpenVINO FP32, ahora (`share_inputs`)** | **5,76–6,27** | **8,40** | **4,79** | **0** (y 0 colores) |
+| encoder INT8 (`ocr48_enc_int8m`) | 2,96 | 4,67 | — | 14 + 24 = 38 de 447 (8,5 %) |
+| encoder INT8 + paso con pesos INT8 (`ocr48_enc_int8m,ocr48_paso_w8`) | 2,86 | 4,26 | **2,37** | 14 + 23 = 37 de 447 (8,3 %) |
+| solo el paso con pesos INT8 (`ocr48_paso_w8`) | 6,22 | 8,54 | 4,91 | 1 + 1 = 2 de 447 |
+
+Los tiempos varían un ~5 % entre tandas, porque el NAS sigue sirviendo a los demás contenedores. Por eso algunas celdas dan un intervalo.
+
+Qué cambia el INT8: casi siempre puntuación (`ENTRADA...` → `ENTRADA..`, `ABURRIDO.` → `ABURRIDO`) o una letra parecida (`jDESCUENTO` → `iDESCUENTO`, `許観` → `評観`). En la letra diminuta, como la de la página de notas del autor en japonés, a veces una línea dudosa desaparece o aparece. Los colores del texto cambian en casi todas las líneas, aunque solo un poco. Si se acepta eso a cambio de la mitad de tiempo de OCR:
+
+```bash
+# 1) Datos de calibración (la primera llamada solo los guarda), en una carpeta de pruebas
+docker run --rm --memory 4g --cpus 2 --cpu-shares 512 --user 1000:100 \
+  -e HOME=/tmp -e OMP_NUM_THREADS=2 -e PYTHONPATH=/nncf \
+  -v /datos/appdata/mangascan/config:/config:ro -v /ruta/nncf:/nncf:ro -v /ruta/pruebas:/salida \
+  -v /datos/src/mangascan:/src:ro -v /ruta/pdfs:/pdf:ro \
+  --entrypoint python mangascan-ai:latest /src/tools/cuantizar_ocr_openvino.py \
+    /pdf/tomo_ja.pdf:100-112 /pdf/tomo_es.pdf:40-50 --salida /salida
+# 2) Una llamada por variante (cada una cabe en 4 GB), con el mismo docker run:
+#      ... cuantizar_ocr_openvino.py x --salida /salida --variantes enc_int8m
+#      ... cuantizar_ocr_openvino.py x --salida /salida --variantes paso_w8
+# 3) Comprobar con verificar_ocr_openvino.py (-e MANGASCAN_OV_DIR=/salida, con los IR FP32 copiados allí):
+#      --modos "CPU,CPU@enc=ocr48_enc_int8m@paso=ocr48_paso_w8"
+# 4) Copiar ocr48_enc_int8m.* y ocr48_paso_w8.* a /config/models/openvino/ y fijar
+#      MANGASCAN_OCR_MODELOS=ocr48_enc_int8m,ocr48_paso_w8
+```
+
+NNCF no viene en la imagen: `pip install --target /ruta/nncf nncf`, y después se borran de esa carpeta `numpy`, `scipy`, `networkx`, `packaging`, `psutil` y `safetensors` para usar los de la imagen. Calibrar todo en un solo proceso superaba los 4 GB. Por eso la primera llamada solo guarda los datos (`calib_ocr48.pkl`, ~700 MB) y sale, y cada variante se cuantiza después en otro proceso, sin PyTorch cargado. Cada variante del encoder tarda ~3 min en el NAS; las de solo pesos, segundos. El script se niega a escribir en `/config/models/openvino`.
+
+**Lo que se probó y no se usa** (todo medido igual, en JA con 2 CPU):
+
+| Prueba | Resultado |
+|---|---|
+| Encoder INT8 dejando en FP32 el transformer (`int8c`), también las depthwise 7×7 (`int8p`), o con SmoothQuant (`int8t`) | La misma pérdida (10–16 líneas) y algo menos de velocidad (2,9–3,4 s/pág). La pérdida viene de las convoluciones del ConvNeXt, no de una capa concreta. |
+| Encoder INT8 sin preset MIXED (`int8`) | Igual de rápido que `int8m`; 17 + 23 líneas distintas. |
+| Encoder con solo los pesos en INT8 (`compress_weights`) | Sin ganancia (6,31 s/pág): solo comprime las MatMul, y lo caro son las convoluciones. 6 líneas distintas. |
+| Paso INT8 completo / pesos INT4 (grupos de 64) | El mismo ahorro que `paso_w8` (≈1,5 s de 8), con 2 y 8 líneas distintas. |
+| `PERFORMANCE_HINT=THROUGHPUT` | 1,56 veces más lento (9,75 s/pág): reparte los hilos en varios *streams*, y el OCR hace una sola petición cada vez. |
+| `ENABLE_CPU_PINNING=NO`, `ENABLE_HYPER_THREADING=NO`, `SCHEDULING_CORE_TYPE=PCORE_ONLY` | Dentro del ruido (6,02–6,44 frente a 6,24 s/pág). Se deja lo de por defecto. |
+| Caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY=5000`) solo en el encoder | Sin ganancia (6,53 s/pág). En el paso reproduce el fallo del aviso de arriba. |
+
+Ni las peticiones asíncronas ni las formas estáticas tienen sentido aquí. El *beam search* encadena los pasos, y cada uno necesita el resultado del anterior. Las formas (ancho de línea, número de haces vivos, longitud de la caché) cambian en cada llamada. El relleno sobrante del encoder lo recorta otra rama (beam search y lotes), y ese ahorro se suma a este. Con `MANGASCAN_OCR_MODELOS`, los modos `CPU@...` del verificador y las propiedades `enc.X`/`paso.X` se pueden repetir estas pruebas con otras versiones de OpenVINO.
 
 ### Imagen congelada (despliegue en NAS)
 
@@ -308,6 +364,8 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
 | `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px` (solo ese modelo): `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
+| `MANGASCAN_OCR_MODELOS` | `ocr48_enc,ocr48_paso` | Nombres (sin extensión) del encoder y del paso del OCR en OpenVINO, dentro de `/config/models/openvino`. `ocr48_enc_int8m,ocr48_paso_w8` es ~2× más rápido pero cambia ~8 % de las líneas. Ver [INT8](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino). |
+| `MANGASCAN_OCR_COMPARTIR` | `1` | `0` hace que OpenVINO copie las entradas del OCR en cada llamada (como antes: mismo texto, algo más lento). |
 | `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU; `1` siempre; `0` nunca. |

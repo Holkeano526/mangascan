@@ -9,6 +9,19 @@ o color distinto y las muestra.
 
 Modos: torch (PyTorch con ocr_rapido.py, como en producción), CPU (OpenVINO CPU), GPU (iGPU, FP32), GPU:f16 (iGPU, FP16).
 
+Variantes de un modo OpenVINO con "@clave=valor" (se pueden encadenar):
+  compartir=0               sin share_inputs (OpenVINO copia las entradas, como antes)
+  enc=NOMBRE / paso=NOMBRE   IR del encoder / del paso en MANGASCAN_OV_DIR (sin extensión),
+                             p. ej. los de tools/cuantizar_ocr_openvino.py
+  CLAVE=VALOR (en mayúsculas) propiedad de OpenVINO, p. ej. PERFORMANCE_HINT=THROUGHPUT,
+                             NUM_STREAMS=1, INFERENCE_NUM_THREADS=2, ENABLE_CPU_PINNING=NO.
+                             Con "enc." o "paso." delante, solo para esa red
+                             (p. ej. enc.CPU_RUNTIME_CACHE_CAPACITY=5000)
+
+    --modos "torch,CPU,CPU@enc=ocr48_enc_int8,CPU@paso=ocr48_paso_w8@INFERENCE_NUM_THREADS=2"
+
+Para cada modo OpenVINO muestra también el tiempo dentro del encoder y del paso.
+
 En el NAS (Tiger Lake), en un contenedor APARTE que no toca el servicio. Necesita /dev/dri
 y el grupo render para la GPU, y los IR generados con tools/convertir_ocr_openvino.py:
 
@@ -64,6 +77,26 @@ def cargar_paginas(ruta: Path, rango: str):
     return paginas
 
 
+class Cronometro:
+    """Mide el tiempo dentro del encoder y del paso de una red OpenVINO."""
+
+    def __init__(self, red):
+        self.red, self.t_enc, self.t_paso, self.n_paso = red, 0.0, 0.0, 0
+
+    def encoder(self, *x):
+        t = time.perf_counter()
+        r = self.red.encoder(*x)
+        self.t_enc += time.perf_counter() - t
+        return r
+
+    def paso_decoder(self, *x):
+        t = time.perf_counter()
+        r = self.red.paso_decoder(*x)
+        self.t_paso += time.perf_counter() - t
+        self.n_paso += 1
+        return r
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("entrada", type=Path, help="PDF o carpeta con PNG")
@@ -101,29 +134,53 @@ async def main() -> None:
     core = ov.Core()
     resultados = {}
     for modo in a.modos.split(","):
-        disp, _, prec = modo.partition(":")
+        base, *opciones = modo.split("@")
+        disp, _, prec = base.partition(":")
+        crono = None
         if modo == "torch":
             m.infer_beam_batch_tensor = original
         else:
             os.environ["MANGASCAN_OCR_PRECISION"] = prec or "f32"
+            nombres, extra = ["ocr48_enc", "ocr48_paso"], {}
+            for o in opciones:
+                k, _, v = o.partition("=")
+                if k == "enc":
+                    nombres[0] = v
+                elif k == "paso":
+                    nombres[1] = v
+                elif k == "compartir":
+                    os.environ["MANGASCAN_OCR_COMPARTIR"] = v
+                else:
+                    extra[k] = int(v) if v.isdigit() else v
             try:
-                red = OCR48OpenVINO(disp, None, core)
+                red = OCR48OpenVINO(disp, None, core, tuple(nombres), extra)
             except Exception as e:
                 print(f"{modo}: no disponible ({e})")
                 continue
+            os.environ.pop("MANGASCAN_OCR_COMPARTIR", None)
+            crono = Cronometro(red)
             m.infer_beam_batch_tensor = (lambda red: lambda img, w, beams_k=5, max_seq_length=255, **kw:
-                                         beam_search(red, m, img, w, beams_k, max_seq_length=max_seq_length))(red)
+                                         beam_search(red, m, img, w, beams_k, max_seq_length=max_seq_length))(crono)
         tiempos, textos = {}, {}
-        for _ in range(a.repeticiones):
-            for nombre, img in paginas:
-                q = copy.deepcopy(lineas[nombre])
-                t = time.perf_counter()
-                await ocr.recognize(img, q, OcrConfig(), False)
-                tiempos[nombre] = min(tiempos.get(nombre, 1e9), time.perf_counter() - t)
-                textos[nombre] = [(x.text, x.fg_r, x.fg_g, x.fg_b, x.bg_r, x.bg_g, x.bg_b) for x in q]
+        try:
+            for _ in range(a.repeticiones):
+                for nombre, img in paginas:
+                    q = copy.deepcopy(lineas[nombre])
+                    t = time.perf_counter()
+                    await ocr.recognize(img, q, OcrConfig(), False)
+                    tiempos[nombre] = min(tiempos.get(nombre, 1e9), time.perf_counter() - t)
+                    textos[nombre] = [(x.text, x.fg_r, x.fg_g, x.fg_b, x.bg_r, x.bg_g, x.bg_b) for x in q]
+        except Exception as e:
+            print(f"{modo}: FALLA ({e})", flush=True)
+            continue
         resultados[modo] = textos
         total = sum(tiempos.values())
-        print(f"{modo:8s} {total:7.2f} s en total, {total / len(paginas):.2f} s/página", flush=True)
+        detalle = ""
+        if crono is not None:
+            r = a.repeticiones
+            detalle = (f" (por repetición: encoder {crono.t_enc / r:.1f} s, paso {crono.t_paso / r:.1f} s"
+                       f" en {crono.n_paso // r} llamadas)")
+        print(f"{modo:8s} {total:7.2f} s en total, {total / len(paginas):.2f} s/página{detalle}", flush=True)
 
     modos = list(resultados)
     ref = resultados[modos[0]]
