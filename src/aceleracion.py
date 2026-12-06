@@ -88,8 +88,9 @@ def activar_detector_gpu() -> bool:
     if not gpu_disponible():
         return False
     try:
-        import einops
         from manga_translator.detection import default as D
+
+        from .ocr_etapa import entrada_dbnet, sigmoide
     except Exception as e:
         logger.warning(f"GPU: detector no parcheable ({e})")
         return False
@@ -102,10 +103,11 @@ def activar_detector_gpu() -> bool:
         try:
             if isinstance(batch, list):
                 batch = np.array(batch)
-            b = einops.rearrange(batch.astype(np.float32) / 127.5 - 1.0, "n h w c -> n c h w")
+            # Mismo resultado que el original, con menos copias (ver ocr_etapa.py)
+            b = entrada_dbnet(batch)
             t = time.time()
             r = compilado([b])
-            db = 1.0 / (1.0 + np.exp(-np.asarray(r[0], dtype=np.float32)))
+            db = sigmoide(r[0])
             mask = np.asarray(r[1], dtype=np.float32)
             _estado["t_det"] += time.time() - t
             _estado["n_det"] += 1
