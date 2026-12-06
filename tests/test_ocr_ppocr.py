@@ -63,3 +63,77 @@ def test_modelo_ocr_acepta_ppocr_manga():
     from src.translator_engine import MODELOS_OCR_MIT, modelo_ocr
     assert modelo_ocr(" PPOCR_MANGA ") == "ppocr_manga"
     assert "ppocr_manga" not in MODELOS_OCR_MIT
+
+
+def test_ctc_detalle_da_la_prob_minima():
+    chars = ["<blank>", "あ", "い", " "]
+    m = _probs([3, 1, 0, 2, 3])
+    m[3] = 0.0
+    m[3, 2] = 0.4                  # la "い" sale con prob 0,4
+    texto, media, minima = ocr_ppocr.decodificar_ctc_detalle(m, chars)
+    assert texto == "あい"         # sin los espacios de los extremos
+    assert minima == pytest.approx(0.4)
+    assert media == pytest.approx(0.65)
+
+
+class _Linea:
+    def __init__(self, nombre):
+        self.nombre, self.text, self.prob = nombre, "", 0.0
+
+
+def test_separar_dudosas():
+    lect = [(1, None, "あ", 0.95, 0.92), (2, None, "い", 0.9, 0.5), (3, None, "", 0.0, 0.0),
+            (4, None, "배가좀 고파서", 0.99, 0.95), (5, None, "PODRÍA", 0.99, 0.95)]
+    seguras, dudosas = ocr_ppocr.separar_dudosas(lect, 0.9)
+    assert [x[0] for x in seguras] == [1, 5]
+    assert [x[0] for x in dudosas] == [2, 3, 4]   # el coreano siempre al 48px
+
+
+def test_separar_dudosas_texto_demasiado_corto():
+    ancho4 = np.zeros((48, 192, 3), np.uint8)      # caben ~4 caracteres
+    lect = [(1, ancho4, "…", 0.99, 0.99),           # se ha saltado glifos
+            (2, ancho4, "それ", 0.99, 0.99),
+            (3, np.zeros((48, 48, 3), np.uint8), "…", 0.99, 0.99)]
+    seguras, dudosas = ocr_ppocr.separar_dudosas(lect, 0.9)
+    assert [x[0] for x in seguras] == [2, 3]
+    assert [x[0] for x in dudosas] == [1]
+
+
+def test_mixto_relee_dudosas_con_48px(monkeypatch):
+    import asyncio
+    a, b, c, d = (_Linea(n) for n in "abcd")
+    # En el orden del agrupado (_generate_text_direction), no en el de entrada
+    lecturas = [(a, None, "猥談", 0.8, 0.31, "v"),      # dudosa -> 48px la corrige
+                (b, None, "７時", 0.99, 0.98, "v"),     # segura -> PP-OCR
+                (c, None, "ノハマ", 0.4, 0.2, "h"),     # dudosa -> el 48px la descarta
+                (d, None, "それ", 0.99, 0.99, "h")]     # segura
+    monkeypatch.setattr(ocr_ppocr, "_leer_lineas", lambda img, tl: lecturas)
+    monkeypatch.setattr(ocr_ppocr, "colores", lambda r: ((0, 0, 0), (255, 255, 255)))
+    monkeypatch.setattr(ocr_ppocr, "_forzar_direcciones", lambda: None)
+    monkeypatch.delenv("MANGASCAN_OCR_MIXTO_UMBRAL", raising=False)
+    pedidas, direcciones = [], {}
+
+    async def leer_48px(lineas):
+        pedidas.extend(lineas)
+        direcciones.update(ocr_ppocr._direcciones)
+        a.text, a.prob = "THE猥談", 0.86
+        return [a]
+
+    salida = asyncio.run(ocr_ppocr.reconocer_mixto(None, [d, c, b, a], leer_48px))
+    assert pedidas == [a, c]
+    assert direcciones == {id(a): "v", id(c): "h"}   # la dirección del grupo, no la suya
+    assert ocr_ppocr._direcciones == {}
+    assert salida == [a, b, d]                     # en el orden del agrupado, como el 48px
+    assert [x.text for x in salida] == ["THE猥談", "７時", "それ"]
+
+
+def test_umbral_mixto_configurable(monkeypatch):
+    monkeypatch.setenv("MANGASCAN_OCR_MIXTO_UMBRAL", "0.8")
+    assert ocr_ppocr.umbral_mixto() == 0.8
+    monkeypatch.setenv("MANGASCAN_OCR_MIXTO_UMBRAL", "x")
+    assert ocr_ppocr.umbral_mixto() == ocr_ppocr.UMBRAL_MIXTO
+
+
+def test_modelo_ocr_acepta_ppocr_mixto():
+    from src.translator_engine import modelo_ocr
+    assert modelo_ocr("ppocr_mixto") == "ppocr_mixto"

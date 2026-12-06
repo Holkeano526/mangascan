@@ -41,14 +41,14 @@ SYSTEM_PROMPT = (
 # Valores que acepta manga-image-translator en cfg.ocr.ocr (enum Ocr de config.py),
 # más los OCR propios de MangaScan (ver src/ocr_ppocr.py), que se enganchan aparte.
 MODELOS_OCR_MIT = ("48px", "48px_ctc", "32px", "mocr")
-MODELOS_OCR = MODELOS_OCR_MIT + ("ppocr_manga",)
+MODELOS_OCR = MODELOS_OCR_MIT + ("ppocr_manga", "ppocr_mixto")
 OCR_POR_DEFECTO = "48px"
 
 
 def modelo_ocr(valor: str | None = None) -> str:
     """Modelo de OCR a usar, leído de MANGASCAN_OCR (función pura si se pasa valor).
 
-    Valores: 48px (por defecto), 48px_ctc, 32px, mocr, ppocr_manga. Un valor desconocido
+    Valores: 48px (por defecto), 48px_ctc, 32px, mocr, ppocr_manga, ppocr_mixto. Un valor desconocido
     no rompe el arranque: avisa y usa el de por defecto.
     """
     if valor is None:
@@ -128,7 +128,7 @@ class TraductorMangaOptimizado:
             # OCR 48px en OpenVINO (iGPU o CPU) según MANGASCAN_OCR_DEVICE; si no, PyTorch
             from .ocr_openvino import activar as activar_ocr_openvino
             activar_ocr_openvino()
-            # OCR opcional PP-OCRv6 ajustado a manga (solo con MANGASCAN_OCR=ppocr_manga)
+            # OCR opcional PP-OCRv6 ajustado a manga (MANGASCAN_OCR=ppocr_manga o ppocr_mixto)
             from .ocr_ppocr import activar as activar_ocr_ppocr
             activar_ocr_ppocr()
             # Parches de velocidad con resultado idéntico (colocación de textos)
