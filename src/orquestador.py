@@ -223,16 +223,26 @@ async def procesar_tomo_async(
     return resumen
 
 
+CPUS_MIN_SOLAPAR = 6  # CPU del contenedor a partir de las que auto solapa el OCR
+
+
 def _decidir_solapamiento() -> bool:
-    """MANGASCAN_SOLAPAR_OCR: 1 = siempre, 0 = nunca, auto = si el detector va en la iGPU."""
+    """MANGASCAN_SOLAPAR_OCR: 1 = siempre, 0 = nunca, auto = si el detector va en la iGPU
+    y el contenedor tiene al menos CPUS_MIN_SOLAPAR CPU."""
     modo = os.environ.get("MANGASCAN_SOLAPAR_OCR", "auto").strip().lower()
     if modo in ("1", "si", "sí", "true"):
         activo = True
     elif modo in ("0", "no", "false"):
         activo = False
     else:
+        # auto: solo con el detector en la iGPU y CPU de sobra. Con 4 CPU o menos el OCR
+        # en paralelo se pelea con la detección y el render por los núcleos y por el
+        # margen térmico. En el NAS (i5-1135G7, 24 págs.): con 4 CPU, igual de rápido
+        # (±3 %) pero ~20 % más CPU y el triple de presión de CPU en el host; con 2 CPU,
+        # un 10 % más lento que en serie (ver README, "Recursos en el NAS").
         from .aceleracion import en_gpu
-        activo = en_gpu()["det"]
+        from .recursos import cpus_contenedor
+        activo = en_gpu()["det"] and cpus_contenedor() >= CPUS_MIN_SOLAPAR
     detalle = ""
     if activo:
         # El hilo principal sigue trabajando (render, envío a la iGPU) mientras el
@@ -315,6 +325,9 @@ def main():
 
     nivel = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=nivel, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+    # Hilos según las CPU del contenedor, antes de cargar PyTorch/OpenVINO
+    from .recursos import configurar as configurar_recursos
+    configurar_recursos()
 
     from dotenv import load_dotenv
     load_dotenv()

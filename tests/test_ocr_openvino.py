@@ -51,3 +51,33 @@ def test_hilos_como_ocr_rapido(monkeypatch):
     assert o._hilos_cpu() == 4
     monkeypatch.setattr(ocr_rapido, "_hilos", 3)
     assert o._hilos_cpu() == 3
+
+
+@pytest.mark.parametrize("valor, esperado", [
+    (None, ("ocr48_enc", "ocr48_paso")),
+    ("", ("ocr48_enc", "ocr48_paso")),
+    ("ocr48_enc_int8m", ("ocr48_enc_int8m", "ocr48_paso")),
+    ("ocr48_enc_int8m,ocr48_paso_w8", ("ocr48_enc_int8m", "ocr48_paso_w8")),
+    (",ocr48_paso_w8", ("ocr48_enc", "ocr48_paso_w8")),
+])
+def test_modelos_ocr(monkeypatch, valor, esperado):
+    if valor is None:
+        monkeypatch.delenv("MANGASCAN_OCR_MODELOS", raising=False)
+    else:
+        monkeypatch.setenv("MANGASCAN_OCR_MODELOS", valor)
+    assert o.modelos_ocr() == esperado
+
+
+def test_sin_modelos_elegidos_no_parchea(monkeypatch, tmp_path):
+    """Si MANGASCAN_OCR_MODELOS nombra un IR que no existe, sigue en PyTorch."""
+    pytest.importorskip("openvino")
+    mit = pytest.importorskip("manga_translator.ocr.model_48px")
+    for n in ("ocr48_enc", "ocr48_paso"):
+        for ext in ("xml", "bin"):
+            (tmp_path / f"{n}.{ext}").write_text("")
+    monkeypatch.setenv("MANGASCAN_OCR_DEVICE", "CPU")
+    monkeypatch.setenv("MANGASCAN_OCR_MODELOS", "ocr48_enc_int8m,ocr48_paso")
+    monkeypatch.setattr(o, "_dir_modelos", lambda: tmp_path)
+    carga = mit.Model48pxOCR._load
+    assert o.activar() is False
+    assert mit.Model48pxOCR._load is carga

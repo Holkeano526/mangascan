@@ -24,6 +24,10 @@ Variables de entorno:
                            CPU:  OpenVINO en CPU.
                            TORCH (u OFF/0): el camino original de PyTorch, sin tocar nada.
   MANGASCAN_OCR_PRECISION  f32 (por defecto) | f16. Precisión en la GPU. En CPU siempre f32.
+  MANGASCAN_OCR_MODELOS    "enc,paso": nombres de los IR (por defecto ocr48_enc,ocr48_paso).
+                           ocr48_enc_int8m,ocr48_paso_w8 (tools/cuantizar_ocr_openvino.py) es
+                           ~2x más rápido en CPU pero cambia ~8 % de las líneas (ver README).
+  MANGASCAN_OCR_COMPARTIR  1 (por defecto): OpenVINO lee las entradas sin copiarlas. 0: las copia.
 
 Retroceso: si falta OpenVINO o un modelo, o no compila, el OCR sigue en PyTorch. Si la
 inferencia falla en un lote, ese lote se repite en PyTorch (y se cuenta en resumen()).
@@ -63,6 +67,13 @@ def _hilos_cpu() -> int:
     return int(h) if h.isdigit() and int(h) > 0 else 0
 
 
+def modelos_ocr() -> tuple[str, str]:
+    """Nombres (sin extensión) del encoder y del paso: MANGASCAN_OCR_MODELOS="enc,paso"."""
+    v = os.environ.get("MANGASCAN_OCR_MODELOS", "").strip()
+    enc, _, paso = v.partition(",")
+    return (enc.strip() or "ocr48_enc", paso.strip() or "ocr48_paso")
+
+
 def _dir_modelos():
     from .aceleracion import DIR_MODELOS
     return DIR_MODELOS
@@ -71,7 +82,9 @@ def _dir_modelos():
 class OCR48OpenVINO:
     """Encoder + paso del decodificador compilados en un dispositivo de OpenVINO."""
 
-    def __init__(self, dispositivo: str, dir_modelos=None, core=None):
+    def __init__(self, dispositivo: str, dir_modelos=None, core=None, nombres=None, extra=None):
+        """nombres: (encoder, paso) sin extensión; por defecto modelos_ocr(). extra: propiedades
+        de OpenVINO que se añaden a las de por defecto (solo para pruebas)."""
         if core is None:
             from .aceleracion import core as core_compartido
             core = core_compartido()
@@ -89,21 +102,31 @@ class OCR48OpenVINO:
             hilos = _hilos_cpu()
             if hilos:
                 cfg["INFERENCE_NUM_THREADS"] = hilos
-        faltan = [n for n in ("ocr48_enc", "ocr48_paso") if not (d / f"{n}.xml").exists() or not (d / f"{n}.bin").exists()]
+        extra = extra or {}
+        cfg.update({k: v for k, v in extra.items() if "." not in k})
+        # "enc.CLAVE" / "paso.CLAVE": solo para esa red
+        cfg_red = {r: {**cfg, **{k.split(".", 1)[1]: v for k, v in extra.items() if k.startswith(r + ".")}}
+                   for r in ("enc", "paso")}
+        n_enc, n_paso = nombres or modelos_ocr()
+        faltan = [n for n in (n_enc, n_paso) if not (d / f"{n}.xml").exists() or not (d / f"{n}.bin").exists()]
         if faltan:
             raise FileNotFoundError(f"faltan modelos {faltan} en {d}")
         t = time.time()
-        self.enc = core.compile_model(str(d / "ocr48_enc.xml"), dispositivo, cfg).create_infer_request()
-        self.paso = core.compile_model(str(d / "ocr48_paso.xml"), dispositivo, cfg).create_infer_request()
+        self.enc = core.compile_model(str(d / f"{n_enc}.xml"), dispositivo, cfg_red["enc"]).create_infer_request()
+        self.paso = core.compile_model(str(d / f"{n_paso}.xml"), dispositivo, cfg_red["paso"]).create_infer_request()
+        self.nombres = (n_enc, n_paso)
+        # share_inputs: OpenVINO lee los arrays de numpy sin copiarlos (kmem/vmem y la caché
+        # del decodificador ocupan decenas de MB por paso). Mismo resultado; MANGASCAN_OCR_COMPARTIR=0 lo quita.
+        self.compartir = os.environ.get("MANGASCAN_OCR_COMPARTIR", "1").strip() != "0"
         self.dispositivo = dispositivo
         logger.info(f"OCR 48px: OpenVINO {dispositivo} compilado en {time.time() - t:.1f}s")
 
     def encoder(self, img, mask, qc, qs, kc, ks):
-        self.enc.infer([img, mask, qc, qs, kc, ks])
+        self.enc.infer([img, mask, qc, qs, kc, ks], share_inputs=self.compartir)
         return self.enc.get_output_tensor(0).data.copy(), self.enc.get_output_tensor(1).data.copy()
 
     def paso_decoder(self, tok, kcache, vcache, kmem, vmem, mask, qc, qs, kc, ks):
-        self.paso.infer([tok, kcache, vcache, kmem, vmem, mask, qc, qs, kc, ks])
+        self.paso.infer([tok, kcache, vcache, kmem, vmem, mask, qc, qs, kc, ks], share_inputs=self.compartir)
         return tuple(self.paso.get_output_tensor(i).data.copy() for i in range(5))
 
 
@@ -312,7 +335,7 @@ def activar() -> bool:
         logger.info(f"OCR 48px: OpenVINO no disponible ({e}); sigue en PyTorch")
         return False
     d = _dir_modelos()
-    if not all((d / f"{n}.{ext}").exists() for n in ("ocr48_enc", "ocr48_paso") for ext in ("xml", "bin")):
+    if not all((d / f"{n}.{ext}").exists() for n in modelos_ocr() for ext in ("xml", "bin")):
         logger.info(f"OCR 48px: sin modelos OpenVINO en {d}; sigue en PyTorch")
         return False
     carga_original = Model48pxOCR._load
