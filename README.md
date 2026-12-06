@@ -86,10 +86,11 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_openvino.py` | OCR `48px` con OpenVINO (encoder y paso del decodificador; el beam search sigue en Python), con vuelta a PyTorch. |
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
+| `src/ocr_etapa.py` | Lo que rodea a las redes en la etapa de detección + OCR, con **resultado idéntico**: colores en numpy, agrupado en burbujas con prefiltro, entrada del detector sin copias. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`). |
 
 ---
 
@@ -114,6 +115,7 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
 | OCR con OpenVINO en CPU | mismo texto y color en todas las líneas: 313 en el NAS y 467 en un PC |
+| Etapa de OCR (`ocr_etapa.py`) | 407 líneas y 128 burbujas de 16 páginas con las mismas cajas, texto, probabilidad y colores (medido en el NAS) |
 | OCR rápido (`ocr_rapido.py`) | 521 líneas de 27 páginas con el mismo texto, la misma probabilidad (bit a bit) y los mismos colores (medido en el NAS) |
 
 ### OCR en CPU (`ocr_rapido.py`)
@@ -272,6 +274,90 @@ touch /tmp/bench-tomo/parar; wait
 ```
 
 `--comparar otro.json` cuenta las burbujas cuyo texto cambia respecto a otra corrida.
+
+
+### Etapa de OCR completa (`ocr_etapa.py`)
+
+Se perfiló la etapa entera de detección + OCR + agrupado tal como corre en el servicio (`detectar_lineas` + `_leer`: detector en la iGPU, OCR `48px` con OpenVINO en CPU, agrupado en burbujas), para ver cuánto pesa lo que **rodea** a las redes: recortar y enderezar las líneas, normalizar, sacar los colores, agrupar, ordenar, convertir entre PIL, numpy y torch.
+
+Se midió en el NAS (i5-1135G7) en un contenedor desechable con `--cpus 2`, `OMP_NUM_THREADS=2` y la iGPU (`--device /dev/dri`), con el mejor de 2 repeticiones. Se usaron 10 páginas en japonés de 2880×2003 px (143 líneas) y 6 en español de 1280×1854 px (264 líneas). Herramienta: `tools/perfil_etapa_ocr.py` (cronómetros por función y cProfile).
+
+| Parte (s/página) | JA 2880 px | ES 1280 px | Qué es |
+|---|---|---|---|
+| **Redes del OCR** (encoder + beam search en OpenVINO) | ~6,3 | ~8,9 | red |
+| Detector DBNet en la iGPU (con su entrada y salida) | 1,96 | 1,90 | red |
+| **Filtro bilateral** antes del detector (`cv2.bilateralFilter(img, 17, 80, 80)`) | **2,28** | **0,99** | preprocesado |
+| PNG → numpy (`Image.open` + `load_image`) | 0,11 | 0,05 | conversión |
+| Agrupado en burbujas (`textline_merge`) | 0,024 | 0,103 | Python + shapely |
+| Recorte y enderezado de líneas (homografía + `warpPerspective`) | 0,004 | 0,009 | OpenCV |
+| Agrupado previo de líneas (ya con el prefiltro de `ocr_rapido.py`) | 0,004 | 0,010 | Python |
+| Posprocesado de DBNet (contornos, polígonos) | 0,014 | 0,021 | OpenCV |
+| Redimensionado para el detector | 0,009 | 0,007 | OpenCV |
+| Lotes, normalización y colores del OCR (sin la red) | 0,020 | 0,043 | Python + torch |
+| **Etapa completa** | **10,1** | **11,2** | |
+
+Conclusiones:
+- Fuera de las redes, **lo único que pesa es el filtro bilateral** que manga-image-translator aplica a la página entera, a resolución original, antes de detectar: el 23 % de la etapa en las páginas grandes y el 9 % en las pequeñas. Todo lo demás junto (recortes, normalización, colores, agrupados, conversiones) se queda en un 1-3 %.
+- Las redes del OCR son ~60-80 % de la etapa (las optimizan `ocr_rapido.py`, `ocr_openvino.py` y otras sesiones), y su tiempo varía bastante entre corridas: en una página densa, de 23 a 31 s con la misma red. Por eso las mejoras pequeñas de abajo se miden pieza a pieza (`--componentes`: original y parche en el mismo proceso, con los datos grabados de las mismas páginas) y no sobre el total.
+
+**Parches sin pérdida** (`src/ocr_etapa.py`, activos por defecto; `MANGASCAN_ETAPA_RAPIDA=0` los quita). Tiempos en s/página, original → parche, medidos con `--componentes` (el agrupado incluye la copia de las líneas, igual en los dos):
+
+| Parche | JA | ES | Resultado |
+|---|---|---|---|
+| Texto y colores de cada línea en numpy: el original hacía ~15 operaciones de torch por carácter (`.item()`, `c[0] * 255`…) | 0,020 → 0,012 | 0,043 → 0,027 | idéntico |
+| Prefiltro del agrupado en burbujas: la misma cota exacta que ya usa `ocr_rapido.py` en el agrupado previo (si las cajas están más lejos que el umbral, los polígonos también) | 0,024 → 0,015 | 0,103 → 0,063 | idéntico |
+| Entrada del detector (`/127.5 − 1` y transposición) con una sola reserva de memoria y ya contigua para OpenVINO, y sigmoide de la salida en el sitio (`aceleracion.py`) | 0,027 → 0,014 | 0,096 → 0,038 | idéntico bit a bit |
+| Línea degenerada (sin área o fuera de la imagen): se lee en blanco en vez de romper el OCR de la página. Idea de un fork de upstream | — | — | idéntico en las demás |
+
+Igualdad en el NAS (código de `main` frente a esta rama). Se compararon las cajas detectadas, el texto, la probabilidad y los colores de cada línea, y el texto, las cajas, los colores, el tamaño de letra y el ángulo de cada burbuja:
+- JA: 143 líneas y 98 burbujas, **0 distintas**.
+- ES: 264 líneas y 30 burbujas, **0 distintas**.
+
+Además, `tests/test_ocr_etapa.py` compara cada parche con el original.
+
+La ganancia es pequeña (~0,03 s/página en japonés y ~0,11 s/página en español, el 0,3-1 % de la etapa), porque lo que rodea a las redes ya pesaba poco. No hay atajo exacto para el filtro bilateral:
+- Su resultado ya depende del número de hilos de OpenCV: en un PC (OpenCV 4.11), con 16 hilos cambian algunos píxeles en ±1 respecto a 1-8 hilos.
+- En el contenedor ya usa los hilos disponibles (2 con `--cpus 2`: ~2,0 s en una página de 2880 px; con 1 hilo, 3,1 s; forzar 4 hilos en 2 CPU lo empeora a 2,8 s).
+- Filtrar solo los trozos necesarios tampoco da exactamente lo mismo.
+- Solo queda la opción con pérdida de abajo.
+
+**Opción con pérdida (desactivada): `MANGASCAN_DET_BILATERAL=reducido`.** Aplica el filtro bilateral **después** de reducir la página al tamaño del detector (2048 px de lado largo), con el radio escalado, en vez de antes:
+
+| | JA 2880 px (se reduce) | ES 1280 px (se amplía) |
+|---|---|---|
+| Detección, s/página | 4,0 → **2,5** | igual (no cambia nada) |
+| Cajas detectadas distintas | 8 de 10 páginas | 0 |
+| Burbujas con texto distinto | **7 de 98** (líneas partidas o unidas de otra forma; se pierde una línea corta) | 0 |
+
+Solo actúa en páginas de más de 2048 px. Ahorra ~1,5 s por página en ellas, pero cambia el texto de ~7 % de las burbujas, así que no se activa por defecto.
+
+**Revisión de upstream y forks** (diciembre de 2026):
+- `zyddnys/manga-image-translator` no tiene cambios en `ocr/`, `textline_merge/`, `utils/generic.py` ni en el detector desde el commit fijado `95227a2b`.
+- Se compararon las ~600 forks con actividad desde 2025 y los derivados conocidos: `hgmzhn/manga-translator-ui`, `BallonsTranslator` y `comic-translate`.
+- Nadie ha acelerado el `48px`, el recorte de líneas ni el agrupado más allá de lo que ya hacen `ocr_rapido.py` y `ocr_openvino.py`.
+
+| Hallazgo | Dónde | ¿Mismo resultado? | Decisión |
+|---|---|---|---|
+| Línea degenerada → recorte en blanco en vez de excepción | [SamuelPelletier@2913a27a4b](https://github.com/SamuelPelletier/manga-image-translator/commit/2913a27a4b) | sí (salvo el caso que antes fallaba) | **portado** |
+| Refinado de máscara: filtro bilateral solo en los recortes de cada línea, no en la página entera | [wernerchao@fc64dce](https://github.com/wernerchao/manga-image-translator/commit/fc64dce41c75f01ec1235ba01963b65638d67bb7) | **no bit a bit**: con OpenCV multihilo, ±1 en algunos píxeles | pendiente: es de la fase de render; falta medir si cambia la máscara final |
+| Beam search configurable (k=1, búsqueda voraz) | [wernerchao@3b40e74](https://github.com/wernerchao/manga-image-translator/commit/3b40e74897805acb2e9c1c688f9d07ae1ae385cf) | no, cambia el texto | candidato a opción; habría que medir la calidad |
+| Color de la burbuja por la línea dominante, desempate de dirección por número de caracteres | [hikarin-dev@83b1c8e4e6](https://github.com/hikarin-dev/manga-image-translator/commit/83b1c8e4e6) | no, cambia los colores | mejora de calidad posible, sin medir |
+| Probabilidad de la burbuja dividida por el área de sus líneas (no de toda la página) | [Ephemeral-Dust@53960645e0](https://github.com/Ephemeral-Dust/manga-image-translator/commit/53960645e0) | solo cambia `region.prob`, que el pipeline no usa | no aporta |
+| Columnas verticales y bloques solapados en el agrupado | Lypheo `9d6ab3fd8b`, Kruscy `bbaf409efa` | no, cambia las cajas | heurística sin medir |
+| DBNet en OpenVINO | lubenweinb728 `39f0f93705` | — | ya lo tenemos (`aceleracion.py`) |
+
+Para repetir el perfil:
+
+```bash
+docker run --rm --name bench-etapa --memory 4g --cpus 2 --cpu-shares 512 --user 1000:100 \
+  --device /dev/dri --group-add 992 -e HOME=/tmp -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 \
+  -v /datos/appdata/mangascan/config:/config:ro -v /datos/src/mangascan:/src:ro \
+  -v /ruta/del/pdf:/pdf:ro -v /tmp/salida:/out \
+  --entrypoint python mangascan-ai:latest /src/tools/perfil_etapa_ocr.py /pdf/tomo.pdf --paginas 3-12 \
+  --repeticiones 2 --componentes --salida /out/firma.pkl --cprofile /out/perfil.txt
+```
+
+`--comparar a.pkl b.pkl` compara dos firmas (por ejemplo, con `MANGASCAN_ETAPA_RAPIDA=0` y sin ella).
 
 ---
 
@@ -461,6 +547,8 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
+| `MANGASCAN_ETAPA_RAPIDA` | `1` | `0` quita los parches de `ocr_etapa.py` (colores, agrupado en burbujas, líneas degeneradas). Mismo resultado, algo más lento. |
+| `MANGASCAN_DET_BILATERAL` | — | `reducido`: filtro bilateral del detector tras reducir la página. ~1,5 s menos por página de más de 2048 px, pero **cambia el texto de ~7 % de las burbujas**. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `auto` | Hilos de inferencia en CPU. Sin definir o `auto`: min(CPU del contenedor, núcleos físicos), leyendo la cuota de `cpus:` del cgroup (`src/recursos.py`). Un número mayor que las CPU del contenedor se baja a esas CPU con un aviso: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
@@ -581,7 +669,7 @@ Cubren la lógica pura, sin modelos de ML:
 - que los módulos importan,
 - la elección de dispositivo del OCR y su vuelta a PyTorch.
 
-`tests/test_ocr_rapido.py` comprueba que el beam search y el agrupado del OCR rápido dan exactamente lo mismo que el original (con pesos aleatorios, sin el checkpoint). Necesita torch y manga-image-translator, así que solo corre dentro de la imagen Docker o con el código de manga-image-translator en el `PYTHONPATH`; si faltan, se salta.
+`tests/test_ocr_rapido.py` comprueba que el beam search y el agrupado del OCR rápido dan exactamente lo mismo que el original (con pesos aleatorios, sin el checkpoint). Necesita torch y manga-image-translator, así que solo corre dentro de la imagen Docker o con el código de manga-image-translator en el `PYTHONPATH`; si faltan, se salta. `tests/test_ocr_etapa.py` hace lo mismo con los parches de `ocr_etapa.py` (red falsa, sin checkpoint).
 
 La CI los ejecuta en cada PR.
 

@@ -129,6 +129,9 @@ class TraductorMangaOptimizado:
             # Parches de velocidad con resultado idéntico (colocación de textos)
             from .optimizaciones_mit import aplicar as aplicar_optimizaciones
             aplicar_optimizaciones()
+            # Lo que rodea a las redes del OCR, mismo resultado (antes de ocr_rapido)
+            from .ocr_etapa import aplicar as aplicar_ocr_etapa
+            aplicar_ocr_etapa()
             # OCR 48px más rápido en CPU con el mismo texto (beam search sin trabajo repetido)
             from .ocr_rapido import aplicar as aplicar_ocr_rapido
             aplicar_ocr_rapido()
