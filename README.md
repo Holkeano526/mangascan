@@ -90,7 +90,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`). |
 
 ---
 
@@ -559,13 +559,56 @@ El *beam search* del OCR `48px` con OpenVINO pasa por `src/ocr_decodificacion.py
 
 **Probado y descartado:**
 - **Lote menguante.** Retirar las líneas que terminan ya lo hacía el código anterior. Retirar también los haces terminados de una línea viva ahorra menos del 1 % de las filas y cambia la forma de las multiplicaciones.
-- **Parar antes** cuando los haces vivos ya no pueden ganar: el original decide en cuanto 2 de los 5 haces terminan, y el elegido puede ser un haz sin terminar, así que parar antes cambiaría el resultado.
+- **Parar antes** cuando los haces vivos ya no pueden ganar: el original decide en cuanto 2 de los 5 haces terminan, y el elegido puede ser un haz sin terminar, así que parar antes cambiaría el resultado. (Otra cosa es parar las líneas que **ya no pueden pasar el umbral de descarte**: eso no cambia nada y está activado; ver la sección siguiente.)
 - **Preasignar la caché de claves/valores.** OpenVINO necesita la entrada contigua, así que habría que copiarla igual en cada paso. Además, ese coste está dentro del <1 % de Python.
 
 Para repetir la medición (cada corrida, con `flock` y sin trabajos en curso):
 
 ```bash
 docker run --rm --name bench-dec --cpus 2 --memory 4g --cpu-shares 512 --user 1000:100   -e HOME=/tmp -e OMP_NUM_THREADS=2 -e MANGASCAN_OCR_HILOS=2   -v /datos/appdata/mangascan/config:/config -v /datos/src/mangascan:/src:ro -v /ruta/del/pdf:/pdf:ro   --entrypoint python mangascan-ai:latest /src/tools/bench_decodificacion.py /pdf/tomo.pdf --paginas 3-12   --variantes ov,ov-nuevo,ov-nuevo:m160,ov-nuevo:h3 --repeticiones 2 --perfil ov-nuevo
+```
+
+#### El `48px` en modo mixto: encoder y líneas sin salvación
+
+Con `MANGASCAN_OCR=ppocr_mixto` el `48px` solo relee las líneas dudosas. En un perfil de producción el encoder del `48px` era aún el 33 % de la CPU activa. Para atacarlo, `tools/bench_encoder_48px.py` graba los lotes reales que llegan al `48px` en el tomo de prueba (24 páginas: 12 en japonés y 12 en español, 34 lotes, 322 líneas) y los repite con variantes del encoder, comparando tokens, probabilidad y colores bit a bit. Medido en el NAS (contenedor desechable, 2 CPU, cola con `flock`, espera hasta < 80 °C, mejor de 2 rondas intercaladas):
+
+| Variante (34 lotes, 322 líneas) | Total | Encoder | Paso | Columnas codificadas | Líneas con texto distinto |
+|---|---|---|---|---|---|
+| Producción (`main`) | 79,9 s | 65,4 s | 13,9 s | 114 389 | — (1 lote falla y se repite en PyTorch: no contado) |
+| **Con corte de líneas sin salvación (por defecto)** | **77,0 s** | 64,1 s | **12,3 s** | 114 389 | **0** (0 prob, 0 color) y sin fallo |
+| `MANGASCAN_OCR_MARGEN=160` | 76,3 s | 61,4 s | 14,1 s | 105 539 | 0 (87 prob) |
+| `MANGASCAN_OCR_MARGEN=96` | 72,7 s | 57,6 s | 14,2 s | 97 622 | 7 |
+| Caché de formas en el encoder (`enc.CPU_RUNTIME_CACHE_CAPACITY=5000`) | 80,0 s | 65,2 s | 14,2 s | 114 389 | 0 (130 prob, 61 color) |
+| `enc.ENABLE_CPU_PINNING=YES` | 80,7 s | 66,0 s | 14,1 s | 114 389 | 0 |
+| **Encoder INT8** (`ocr48_enc_int8m`, otra tanda: base 68,9 / 57,1 s) | **39,3 s** | **26,6 s (2,15×)** | 12,1 s | 114 389 | **46 (14 %)** |
+| PyTorch (`ocr_rapido`, el retroceso) | 128,6 s | — | — | — | 0 (251 prob) |
+
+Lo que dicen los números:
+
+- **El relleno ya no es el problema.** De las 114 389 columnas que entran al encoder, 74 813 son texto (65 %): el resto es el margen exacto de 320 px de `codificar()`. Bajar el margen solo ahorra un 1,5 % (160 px) o un 7,5 % (96 px, ya con 7 líneas distintas). Ordenar o agrupar más por anchura no tiene de dónde sacar.
+- **Los ajustes de OpenVINO no ganan nada** con 2 CPU: la caché de formas y el *pinning* quedan en el ruido (como ya se vio en [INT8 y ajustes](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino)). Además, la caché cambia bits de la probabilidad.
+- **El trabajo repetido sí lo era.** En cada tomo, una línea ilegible (es_012, un garabato de 206 px) hacía que el 48px leyera en bucle. Los haces no terminaban, saltaba la salvaguarda de `decodificar()` y el lote entero se repetía en PyTorch: ~11 s en una sola página. Esa línea acaba con probabilidad 0,0 y se descarta igual.
+
+**Corte de líneas sin salvación (activado, sin pérdida).** Quien llama al `48px` descarta las líneas con probabilidad < `config.prob` (0,2). En el *beam search*, la log-probabilidad de cada haz es la de su padre más la del carácter nuevo, que es ≤ 0. Así que la del mejor haz de una línea nunca sube de un paso al siguiente, y la probabilidad final de la línea nunca supera la de su mejor haz en ningún paso. En cuanto ese mejor haz cae por debajo del umbral (con una holgura de 0,001 en log-probabilidad por el redondeo), la línea deja de decodificarse: se iba a descartar igual. `ocr_etapa.py` deja el umbral en el modelo y `ocr_decodificacion.decodificar()` corta. Las líneas que pasan el umbral salen idénticas: en los 34 lotes, 0 diferencias de texto, de probabilidad y de color. La línea en bucle se corta en el paso 3, y el lote ya no se repite en PyTorch. `MANGASCAN_OCR_CORTE=0` lo desactiva.
+
+**Encoder INT8 en las líneas dudosas (opcional, con pérdida, desactivado).** En modo mixto el `48px` solo ve las líneas dudosas, así que `MANGASCAN_OCR_MODELOS=ocr48_enc_int8m,ocr48_paso` ya es «INT8 solo para las dudosas». El encoder va 2,15 veces más rápido, pero cambia el texto de 46 de las 322 líneas (14 %, más que el ~8 % del `48px` puro): las dudosas son justo las difíciles. Hay mejoras (`PERDON` → `PERDÓN`, `PELiCULA` → `PELICULA`, `な2ですけど` → `なんですけど`, `U-USANDOLO..` → `U-USÁNDOLO…`) y empeoramientos (`ZOOLÓGICO` → `ZOOLOGICO`, `ウト…` → `ウ人…`, `濃厚テリた` → `涙厚`, `若林 ルカ` → `若林 ル`, `iVAMOS!` → `jVAMOS!`). No es neutro, así que no se activa. Para generarlo, ver [INT8 y ajustes](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino) (se calibró con las páginas 20–31 y 18–29 de los mismos tomos, distintas de las de la prueba).
+
+**Tomo completo** (`tools/bench_tomo.py`, 24 páginas, `ppocr_mixto`, traducción simulada, 2 CPU, `MANGASCAN_SOLAPAR_OCR=0`, `main` y rama intercalados el mismo día, espera hasta < 80 °C antes de cada corrida):
+
+| Corrida | s/página | CPU·s/página | OCR s/página | Burbujas iguales a `main` |
+|---|---|---|---|---|
+| `main` (1) | 11,29 | 17,36 | 4,31 | — |
+| **rama (1)** | **10,48** | **16,05** | **3,71** | **177 de 177** |
+| `main` (2) | XX | XX | XX | — |
+| **rama (2)** | **XX** | **XX** | **XX** | **XX** |
+| rama + encoder INT8 | XX | XX | XX | XX |
+
+Para repetir (en contenedores desechables como los de arriba, con la carpeta de PNG del tomo en `/pags`):
+
+```bash
+python tools/bench_encoder_48px.py grabar /pags --salida /out/lotes.pkl          # con MANGASCAN_OCR=ppocr_mixto
+python tools/bench_encoder_48px.py repetir /out/lotes.pkl --rondas 2 \
+  --variantes "corte=0;base;margen=160;enc.CPU_RUNTIME_CACHE_CAPACITY=5000;enc=ocr48_enc_int8m" --dir-extra /ruta/ir_int8
 ```
 
 ### Imagen congelada (despliegue en NAS)
@@ -599,6 +642,7 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_OCR_MARGEN` | `320` | Relleno (px) a la derecha de cada línea al codificar con OpenVINO. 320 da el mismo resultado bit a bit que el lote entero; `0` vuelve al lote entero. Por debajo de 320 es más rápido, pero puede cambiar texto. Ver [Decodificación del OCR](#decodificación-del-ocr-ocr_decodificacionpy). |
 | `MANGASCAN_OCR_HACES` | `5` | Haces del *beam search* (1 = greedy). Con menos de 5 es más rápido, pero **cambia texto**. |
 | `MANGASCAN_OCR_GREEDY` | — | Umbral (p. ej. `0.9`): greedy y *beam search* solo para las líneas con menos confianza (OpenVINO). **Cambia texto**. |
+| `MANGASCAN_OCR_CORTE` | `1` | El *beam search* del `48px` en OpenVINO deja de leer las líneas que ya no pueden llegar al umbral de descarte (se descartarían igual). Mismo resultado, más rápido; `0` lo desactiva. Ver [El 48px en modo mixto](#el-48px-en-modo-mixto-encoder-y-líneas-sin-salvación). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `auto` | Hilos de inferencia en CPU. Sin definir o `auto`: min(CPU del contenedor, núcleos físicos), leyendo la cuota de `cpus:` del cgroup (`src/recursos.py`). Un número mayor que las CPU del contenedor se baja a esas CPU con un aviso: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)
