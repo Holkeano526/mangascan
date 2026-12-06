@@ -38,15 +38,17 @@ SYSTEM_PROMPT = (
 
 
 # ─── Modelo de OCR ────────────────────────────────────────────────────
-# Valores que acepta manga-image-translator en cfg.ocr.ocr (enum Ocr de config.py).
-MODELOS_OCR = ("48px", "48px_ctc", "32px", "mocr")
+# Valores que acepta manga-image-translator en cfg.ocr.ocr (enum Ocr de config.py),
+# más los OCR propios de MangaScan (ver src/ocr_ppocr.py), que se enganchan aparte.
+MODELOS_OCR_MIT = ("48px", "48px_ctc", "32px", "mocr")
+MODELOS_OCR = MODELOS_OCR_MIT + ("ppocr_manga",)
 OCR_POR_DEFECTO = "48px"
 
 
 def modelo_ocr(valor: str | None = None) -> str:
     """Modelo de OCR a usar, leído de MANGASCAN_OCR (función pura si se pasa valor).
 
-    Valores: 48px (por defecto), 48px_ctc, 32px, mocr. Un valor desconocido
+    Valores: 48px (por defecto), 48px_ctc, 32px, mocr, ppocr_manga. Un valor desconocido
     no rompe el arranque: avisa y usa el de por defecto.
     """
     if valor is None:
@@ -126,6 +128,9 @@ class TraductorMangaOptimizado:
             # OCR 48px en OpenVINO (iGPU o CPU) según MANGASCAN_OCR_DEVICE; si no, PyTorch
             from .ocr_openvino import activar as activar_ocr_openvino
             activar_ocr_openvino()
+            # OCR opcional PP-OCRv6 ajustado a manga (solo con MANGASCAN_OCR=ppocr_manga)
+            from .ocr_ppocr import activar as activar_ocr_ppocr
+            activar_ocr_ppocr()
             # Parches de velocidad con resultado idéntico (colocación de textos)
             from .optimizaciones_mit import aplicar as aplicar_optimizaciones
             aplicar_optimizaciones()
@@ -155,8 +160,10 @@ class TraductorMangaOptimizado:
             cfg.force_simple_sort = True
             # Modelo de OCR elegible con MANGASCAN_OCR (ver README, "Modelos de OCR")
             from manga_translator.config import Ocr
-            cfg.ocr.ocr = Ocr(modelo_ocr())
-            logger.info(f"OCR: {cfg.ocr.ocr.value}")
+            modelo = modelo_ocr()
+            # Un OCR propio sustituye a dispatch_ocr; si falla, vuelve al 48px
+            cfg.ocr.ocr = Ocr(modelo if modelo in MODELOS_OCR_MIT else OCR_POR_DEFECTO)
+            logger.info(f"OCR: {modelo}")
             self._config_cache = cfg
 
         cfg = self._config_cache
