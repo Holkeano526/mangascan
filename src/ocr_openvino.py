@@ -334,11 +334,13 @@ def activar() -> bool:
             return
         # Vuelta atrás: el método de la clase, que ocr_rapido.aplicar() ya cambió por el rápido
         original = modelo.infer_beam_batch_tensor
+        # Mismo beam search que beam_search() (bit a bit), con las opciones con pérdida
+        from .ocr_decodificacion import beam_search_ov
 
         def infer_ov(img, img_widths, beams_k=5, start_tok=1, end_tok=2, pad_tok=0, max_finished_hypos=2, max_seq_length=384):
             try:
                 t = time.time()
-                r = beam_search(red, modelo, img, img_widths, beams_k, start_tok, end_tok, max_finished_hypos, max_seq_length)
+                r = beam_search_ov(red, modelo, img, img_widths, beams_k, start_tok, end_tok, max_finished_hypos, max_seq_length)
                 _estado["t"] += time.time() - t
                 _estado["lotes"] += 1
                 return r

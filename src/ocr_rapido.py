@@ -364,6 +364,10 @@ def aplicar() -> None:
             _generate_text_direction_original = common.CommonOCR._generate_text_direction
             common.CommonOCR._generate_text_direction = _generate_text_direction_rapido
             partes += ["beam search sin trabajo repetido", "agrupado con prefiltro"]
+        from .ocr_decodificacion import ajustar_haces_torch, haces_env
+        if haces_env() < 5:  # opción con pérdida (MANGASCAN_OCR_HACES): menos haces
+            ocr_cls.infer_beam_batch_tensor = ajustar_haces_torch(ocr_cls.infer_beam_batch_tensor)
+            partes.append(f"{haces_env()} haces (con pérdida)")
         model_48px.Model48pxOCR._infer = _envolver_infer(model_48px.Model48pxOCR._infer)
         fijar_hilos(hilos_env())
         if _hilos > 0:
