@@ -197,25 +197,25 @@ Se midió en el NAS (i5-1135G7) en un contenedor desechable con `--cpus 2`, `OMP
 | Detector DBNet en la iGPU (con su entrada y salida) | 1,96 | 1,90 | red |
 | **Filtro bilateral** antes del detector (`cv2.bilateralFilter(img, 17, 80, 80)`) | **2,28** | **0,99** | preprocesado |
 | PNG → numpy (`Image.open` + `load_image`) | 0,11 | 0,05 | conversión |
-| Agrupado en burbujas (`textline_merge`) | COMP_MERGE_A_JA | COMP_MERGE_A_ES | Python + shapely |
+| Agrupado en burbujas (`textline_merge`) | 0,024 | 0,103 | Python + shapely |
 | Recorte y enderezado de líneas (homografía + `warpPerspective`) | 0,004 | 0,009 | OpenCV |
 | Agrupado previo de líneas (ya con el prefiltro de `ocr_rapido.py`) | 0,004 | 0,010 | Python |
 | Posprocesado de DBNet (contornos, polígonos) | 0,014 | 0,021 | OpenCV |
 | Redimensionado para el detector | 0,009 | 0,007 | OpenCV |
-| Lotes, normalización y colores del OCR (sin la red) | COMP_OCR_A_JA | COMP_OCR_A_ES | Python + torch |
+| Lotes, normalización y colores del OCR (sin la red) | 0,020 | 0,043 | Python + torch |
 | **Etapa completa** | **10,1** | **11,2** | |
 
 Conclusiones:
 - Fuera de las redes, **lo único que pesa es el filtro bilateral** que manga-image-translator aplica a la página entera, a resolución original, antes de detectar: el 23 % de la etapa en las páginas grandes y el 9 % en las pequeñas. Todo lo demás junto (recortes, normalización, colores, agrupados, conversiones) se queda en un 1-3 %.
 - Las redes del OCR son ~60-80 % de la etapa (las optimizan `ocr_rapido.py`, `ocr_openvino.py` y otras sesiones), y su tiempo varía bastante entre corridas: en una página densa, de 23 a 31 s con la misma red. Por eso las mejoras pequeñas de abajo se miden pieza a pieza (`--componentes`: original y parche en el mismo proceso, con los datos grabados de las mismas páginas) y no sobre el total.
 
-**Parches sin pérdida** (`src/ocr_etapa.py`, activos por defecto; `MANGASCAN_ETAPA_RAPIDA=0` los quita). Tiempos en s/página, original → parche:
+**Parches sin pérdida** (`src/ocr_etapa.py`, activos por defecto; `MANGASCAN_ETAPA_RAPIDA=0` los quita). Tiempos en s/página, original → parche, medidos con `--componentes` (el agrupado incluye la copia de las líneas, igual en los dos):
 
 | Parche | JA | ES | Resultado |
 |---|---|---|---|
-| Texto y colores de cada línea en numpy: el original hacía ~15 operaciones de torch por carácter (`.item()`, `c[0] * 255`…) | COMP_OCR_JA | COMP_OCR_ES | idéntico |
-| Prefiltro del agrupado en burbujas: la misma cota exacta que ya usa `ocr_rapido.py` en el agrupado previo (si las cajas están más lejos que el umbral, los polígonos también) | COMP_MERGE_JA | COMP_MERGE_ES | idéntico |
-| Entrada del detector (`/127.5 − 1` y transposición) con una sola reserva de memoria y ya contigua para OpenVINO, y sigmoide de la salida en el sitio (`aceleracion.py`) | COMP_DET_JA | COMP_DET_ES | idéntico bit a bit |
+| Texto y colores de cada línea en numpy: el original hacía ~15 operaciones de torch por carácter (`.item()`, `c[0] * 255`…) | 0,020 → 0,012 | 0,043 → 0,027 | idéntico |
+| Prefiltro del agrupado en burbujas: la misma cota exacta que ya usa `ocr_rapido.py` en el agrupado previo (si las cajas están más lejos que el umbral, los polígonos también) | 0,024 → 0,015 | 0,103 → 0,063 | idéntico |
+| Entrada del detector (`/127.5 − 1` y transposición) con una sola reserva de memoria y ya contigua para OpenVINO, y sigmoide de la salida en el sitio (`aceleracion.py`) | 0,027 → 0,014 | 0,096 → 0,038 | idéntico bit a bit |
 | Línea degenerada (sin área o fuera de la imagen): se lee en blanco en vez de romper el OCR de la página. Idea de un fork de upstream | — | — | idéntico en las demás |
 
 Igualdad en el NAS (código de `main` frente a esta rama). Se compararon las cajas detectadas, el texto, la probabilidad y los colores de cada línea, y el texto, las cajas, los colores, el tamaño de letra y el ángulo de cada burbuja:
@@ -224,8 +224,9 @@ Igualdad en el NAS (código de `main` frente a esta rama). Se compararon las caj
 
 Además, `tests/test_ocr_etapa.py` compara cada parche con el original.
 
-La ganancia es pequeña (TOTAL_GANANCIA s/página), porque lo que rodea a las redes ya pesaba poco. No hay atajo exacto para el filtro bilateral:
-- Su resultado ya depende del número de hilos de OpenCV: con 16 hilos cambian algunos píxeles en ±1 respecto a 1-8 hilos.
+La ganancia es pequeña (~0,03 s/página en japonés y ~0,11 s/página en español, el 0,3-1 % de la etapa), porque lo que rodea a las redes ya pesaba poco. No hay atajo exacto para el filtro bilateral:
+- Su resultado ya depende del número de hilos de OpenCV: en un PC (OpenCV 4.11), con 16 hilos cambian algunos píxeles en ±1 respecto a 1-8 hilos.
+- En el contenedor ya usa los hilos disponibles (2 con `--cpus 2`: ~2,0 s en una página de 2880 px; con 1 hilo, 3,1 s; forzar 4 hilos en 2 CPU lo empeora a 2,8 s).
 - Filtrar solo los trozos necesarios tampoco da exactamente lo mismo.
 - Solo queda la opción con pérdida de abajo.
 
