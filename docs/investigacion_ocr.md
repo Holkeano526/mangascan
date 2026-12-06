@@ -197,6 +197,49 @@ environment:
 - **Hilos:** usa los de `MANGASCAN_OCR_HILOS`, si no los de `OMP_NUM_THREADS`, y si no 2.
 - **Vuelta al `48px`:** si el modelo no se puede descargar o cargar, o falla en una página, el OCR de esa página es el `48px`, y se avisa en el log.
 
+### Modo mixto (`ppocr_mixto`)
+
+En una prueba con traducción real (46 páginas de un capítulo japonés), `ppocr_manga` fue un 16 % más rápido de punta a punta. Pero algunos de sus errores **cambiaban el sentido** de la frase:
+
+| PP-OCR leyó | Era | Traducción que salió |
+|---|---|---|
+| THE装談 | THE猥談 | «la charla **de disfraz**» en vez de «obscena» |
+| 優しS | 優しい | «amable y **sádico**» |
+| 三人目ゃ / 私も夫ゃ | 三人目も / 私も夫も | cambia quién quiere qué |
+| 遊妊 | 避妊 | — |
+
+PP-OCR da la probabilidad de **cada carácter**, y en todos esos errores hay alguno dudoso: 0,31 (装), 0,19 (ゃ), 0,53 (S), 0,53 (遊). En cambio, donde PP-OCR acierta y el `48px` no, suele estar seguro: 7時 (0,99), みたいな (0,96), それじゃん (0,99).
+
+`MANGASCAN_OCR=ppocr_mixto` aprovecha eso, línea a línea:
+
+1. PP-OCR lee todas las líneas de la página.
+2. El `48px` relee las líneas **dudosas** y decide (si las descarta, se descartan). Una línea es dudosa si:
+   - tiene algún carácter con probabilidad < `MANGASCAN_OCR_MIXTO_UMBRAL` (0,9);
+   - tiene coreano: PP-OCR manga lee el hangul a veces con seguridad pero mal (se come espacios);
+   - su texto tiene menos de la mitad de caracteres que caben en el recorte (ancho/alto): PP-OCR se salta los glifos que no conoce sin bajar la probabilidad (앞에서… leído «…»).
+3. El `48px` recibe en cada línea dudosa la dirección (horizontal o vertical) que le habría dado su grupo en la página entera, y el resultado sale en el mismo orden que con el `48px`.
+
+**Medición** (NAS, contenedor desechable con 2 CPU, `tools/bench_ocr_mixto.py`; tiempo de OCR + agrupado, sin detección):
+
+| Páginas | `48px` | `ppocr_mixto` | Burbujas idénticas |
+|---|---|---|---|
+| Japonés, 46 | 89,3 s | **30,5 s (−66 %)** | 191 de 220 |
+| Español, 8 | 51,1 s | **40,1 s (−22 %)** | 18 de 27 |
+| Coreano, 8 | 14,8 s | 18,2 s (+23 %) | 59 de 62 |
+
+- **Japonés:** desaparecen todos los errores de la tabla de arriba, y también 発んでく (飛んでく), 人れて (入れて) y アこジ (アンジ) del `48px`. Las diferencias que quedan son de signos (⁉ / ！？, ７ / 7, ～ / 〜), alargamientos (アリーー / アリー) y ミュ / ミユ. Además lee bien それじゃん, それに… y みたいな, que el `48px` cortaba o leía mal.
+- **Español:** lee mejor las tildes (PODRÍA, PELÍCULAS) y 3 globos que el `48px` se saltaba. Algún error nuevo: VOLADORO (VOLADOR O).
+- **Coreano:** casi todo pasa por el `48px`, así que no gana tiempo: se pierde ~0,4 s por página en leerlo antes con PP-OCR. Hay 3 diferencias menores (♯ / 井, un «뒷…» perdido y un espacio). Para manhwa coreano conviene seguir con `48px`.
+- En la prueba, ~23 % de las líneas japonesas pasaron por el `48px`.
+
+```yaml
+environment:
+  - MANGASCAN_OCR=ppocr_mixto
+  # - MANGASCAN_OCR_MIXTO_UMBRAL=0.9   # más alto = más líneas al 48px
+```
+
+Usa el mismo modelo, carpeta e hilos que `ppocr_manga`. Si PP-OCR falla en una página, esa página la lee entera el `48px`.
+
 ## 5. Cómo reproducirlo
 
 Modelos que espera `--modelos`, por carpeta:

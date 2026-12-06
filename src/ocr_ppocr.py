@@ -1,5 +1,6 @@
 """
-OCR opcional con PP-OCRv6 small ajustado a manga (`MANGASCAN_OCR=ppocr_manga`).
+OCR opcional con PP-OCRv6 small ajustado a manga (`MANGASCAN_OCR=ppocr_manga`)
+y modo mixto con el `48px` (`MANGASCAN_OCR=ppocr_mixto`).
 
 Reconocedor CTC de PaddleOCR (5,3 M parámetros, 21 MB) ajustado con manga
 japonés por fumetodev (Apache-2.0):
@@ -16,6 +17,15 @@ Diferencias con el `48px`:
 - Solo japonés (y algo de latín): no lee coreano.
 - No predice colores: se estiman de los píxeles del recorte (ver colores()).
 - Probabilidad = media de la probabilidad de cada carácter emitido (CTC).
+
+Modo mixto (`ppocr_mixto`): PP-OCR lee todas las líneas y las que tienen
+algún carácter con probabilidad < MANGASCAN_OCR_MIXTO_UMBRAL (0,9) se vuelven
+a leer con el `48px`, que decide (si el `48px` la descarta, se descarta).
+Los errores de PP-OCR que cambian el sentido (猥談→装談, も→ゃ, 避妊→遊妊…)
+tienen siempre algún carácter dudoso, y donde acierta y el `48px` no (7時,
+みたい…) suele estar seguro. También van al `48px` las líneas con coreano y
+las que salen mucho más cortas de lo que cabe en el recorte. En 46 páginas
+japonesas el OCR baja de 89 s a 31 s. Ver docs/investigacion_ocr.md.
 
 Se engancha sustituyendo `dispatch_ocr` en manga_translator: con otro valor de
 MANGASCAN_OCR no hace nada. Los modelos se descargan la primera vez en
@@ -34,6 +44,8 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 NOMBRE = "ppocr_manga"
+NOMBRE_MIXTO = "ppocr_mixto"
+UMBRAL_MIXTO = 0.9   # probabilidad mínima por carácter para fiarse de PP-OCR
 
 _HF = "https://huggingface.co"
 ARCHIVOS = {
@@ -96,17 +108,33 @@ def diccionario(ruta_yml: Path) -> list[str]:
     return ["<blank>"] + list(yml["PostProcess"]["character_dict"]) + [" "]
 
 
-def decodificar_ctc(probs: np.ndarray, chars: list[str]) -> tuple[str, float]:
-    """CTC voraz sobre [T, C] (ya en softmax). Devuelve (texto, prob media)."""
+def decodificar_ctc_detalle(probs: np.ndarray, chars: list[str]) -> tuple[str, float, float]:
+    """CTC voraz sobre [T, C] (ya en softmax). Devuelve (texto, prob media, prob mínima).
+
+    La media y la mínima son de los caracteres que quedan tras quitar los
+    espacios de los extremos.
+    """
     ind = probs.argmax(-1)
     mx = probs.max(-1)
-    texto, confs, prev = [], [], -1
+    pares, prev = [], -1
     for t, c in enumerate(ind):
         if c != prev and c != 0 and c < len(chars):
-            texto.append(chars[c])
-            confs.append(float(mx[t]))
+            pares.append((chars[c], float(mx[t])))
         prev = c
-    return "".join(texto).strip(), (float(np.mean(confs)) if confs else 0.0)
+    while pares and pares[0][0].isspace():
+        pares.pop(0)
+    while pares and pares[-1][0].isspace():
+        pares.pop()
+    if not pares:
+        return "", 0.0, 0.0
+    confs = [p for _, p in pares]
+    return "".join(ch for ch, _ in pares), float(np.mean(confs)), float(min(confs))
+
+
+def decodificar_ctc(probs: np.ndarray, chars: list[str]) -> tuple[str, float]:
+    """CTC voraz sobre [T, C] (ya en softmax). Devuelve (texto, prob media)."""
+    texto, media, _ = decodificar_ctc_detalle(probs, chars)
+    return texto, media
 
 
 def _umbral_otsu(gris: np.ndarray) -> int:
@@ -189,10 +217,10 @@ class LectorPPOCR:
             r = r[:, :, ::-1]            # PaddleOCR trabaja en BGR (cv2)
         return (r.astype(np.float32) / 127.5 - 1.0).transpose(2, 0, 1)
 
-    def leer(self, regiones: list[np.ndarray]) -> list[tuple[str, float]]:
-        """Recortes de línea en horizontal -> [(texto, prob)] en el mismo orden."""
+    def leer(self, regiones: list[np.ndarray]) -> list[tuple[str, float, float]]:
+        """Recortes de línea en horizontal -> [(texto, prob media, prob mínima)] en el mismo orden."""
         tensores = [self._tensor(r) for r in regiones]
-        salida: list = [("", 0.0)] * len(tensores)
+        salida: list = [("", 0.0, 0.0)] * len(tensores)
         orden = sorted(range(len(tensores)), key=lambda i: tensores[i].shape[2])
         for k in range(0, len(orden), LOTE):
             idx = orden[k:k + LOTE]
@@ -202,7 +230,7 @@ class LectorPPOCR:
                 x[j, :, :, :tensores[i].shape[2]] = tensores[i]
             probs = self._red(x)
             for j, i in enumerate(idx):
-                salida[i] = decodificar_ctc(probs[j], self.chars)
+                salida[i] = decodificar_ctc_detalle(probs[j], self.chars)
         return salida
 
 
@@ -233,25 +261,130 @@ def lector() -> LectorPPOCR:
     return _lector
 
 
-def reconocer(image: np.ndarray, textlines, umbral: float = UMBRAL_PROB):
-    """Equivale a Model48pxOCR._infer con cuadriláteros: devuelve las líneas leídas."""
+def _leer_lineas(image: np.ndarray, textlines) -> list[tuple]:
+    """[(cuadrilátero, recorte, texto, prob media, prob mínima, dirección)] de cada línea.
+
+    En el orden de _generate_text_direction, que es el que devuelve el `48px`.
+    """
     from manga_translator.ocr.common import CommonOCR
 
     quads = list(CommonOCR._generate_text_direction(None, textlines))
     regiones = [q.get_transformed_region(image, d, ALTO) for q, d in quads]
+    return [(q, r, *res, d) for (q, d), r, res in zip(quads, regiones, lector().leer(regiones))]
+
+
+def _fijar(q, recorte: np.ndarray, texto: str, prob: float) -> None:
+    (q.fg_r, q.fg_g, q.fg_b), (q.bg_r, q.bg_g, q.bg_b) = colores(recorte)
+    q.text, q.prob = texto, prob
+
+
+def reconocer(image: np.ndarray, textlines, umbral: float = UMBRAL_PROB):
+    """Equivale a Model48pxOCR._infer con cuadriláteros: devuelve las líneas leídas."""
     salida = []
-    for (q, _), r, (texto, prob) in zip(quads, regiones, lector().leer(regiones)):
+    for q, r, texto, prob, *_ in _leer_lineas(image, textlines):
         if not texto or prob < umbral:
             continue
-        (q.fg_r, q.fg_g, q.fg_b), (q.bg_r, q.bg_g, q.bg_b) = colores(r)
-        q.text, q.prob = texto, prob
+        _fijar(q, r, texto, prob)
         salida.append(q)
     return salida
 
 
+def umbral_mixto() -> float:
+    try:
+        return float(os.environ.get("MANGASCAN_OCR_MIXTO_UMBRAL", UMBRAL_MIXTO))
+    except ValueError:
+        return UMBRAL_MIXTO
+
+
+def tiene_hangul(texto: str) -> bool:
+    """True si hay algún carácter coreano (sílabas o jamo)."""
+    return any("가" <= c <= "힣" or "ᄀ" <= c <= "ᇿ" or "㄰" <= c <= "㆏"
+               for c in texto)
+
+
+def separar_dudosas(lecturas: list[tuple], umbral: float) -> tuple[list[tuple], list[tuple]]:
+    """Parte las lecturas de _leer_lineas en (seguras, dudosas).
+
+    Dudosa si:
+    - está vacía o tiene algún carácter con prob < umbral;
+    - tiene coreano: PP-OCR manga no está entrenado para coreano y a veces lo
+      lee seguro pero mal (se come espacios); ahí manda el `48px`;
+    - el texto es mucho más corto de lo que cabe en el recorte (menos de la
+      mitad de caracteres que ancho/alto): PP-OCR se ha saltado glifos que no
+      conoce (앞에서… leído como «…») sin bajar la probabilidad.
+    """
+    seguras, dudosas = [], []
+    for lect in lecturas:
+        recorte, texto, minima = lect[1], lect[2], lect[4]
+        segura = (bool(texto) and minima >= umbral and not tiene_hangul(texto)
+                  and not _demasiado_corto(texto, recorte))
+        (seguras if segura else dudosas).append(lect)
+    return seguras, dudosas
+
+
+def _demasiado_corto(texto: str, recorte) -> bool:
+    if recorte is None:
+        return False
+    alto, ancho = recorte.shape[:2]
+    return len(texto) < 0.5 * ancho / max(1, alto)
+
+
+# Durante la relectura del modo mixto: id(línea) -> dirección ('h'/'v'). El
+# `48px` decide la dirección de cada línea por mayoría dentro de su grupo de
+# líneas vecinas; al pasarle solo las dudosas, una línea vertical suelta podría
+# salir horizontal y leerse girada. Con esto recibe la misma dirección que
+# habría tenido leyendo la página entera.
+_direcciones: dict[int, str] = {}
+
+
+def _forzar_direcciones() -> None:
+    """Envuelve (una vez) CommonOCR._generate_text_direction para respetar _direcciones."""
+    from manga_translator.ocr import common
+
+    actual = common.CommonOCR._generate_text_direction
+    if getattr(actual, "_mixto", False):
+        return
+
+    def _generate_text_direction(self, bboxes):
+        if _direcciones and len(bboxes) and all(id(b) in _direcciones for b in bboxes):
+            for b in bboxes:
+                yield b, _direcciones[id(b)]
+            return
+        yield from actual(self, bboxes)
+
+    _generate_text_direction._mixto = True
+    common.CommonOCR._generate_text_direction = _generate_text_direction
+
+
+async def reconocer_mixto(image: np.ndarray, textlines, leer_48px, umbral: float = UMBRAL_PROB):
+    """PP-OCR en todas las líneas; leer_48px(líneas) relee y decide las dudosas.
+
+    Devuelve las líneas leídas en el mismo orden que el `48px`.
+    """
+    lecturas = _leer_lineas(image, list(textlines))
+    seguras, dudosas = separar_dudosas(lecturas, umbral_mixto())
+    leidas = []
+    for q, r, texto, prob, *_ in seguras:
+        if prob >= umbral:
+            _fijar(q, r, texto, prob)
+            leidas.append(q)
+    if dudosas:
+        _forzar_direcciones()
+        _direcciones.update({id(lect[0]): lect[5] for lect in dudosas})
+        try:
+            leidas += list(await leer_48px([lect[0] for lect in dudosas]))
+        finally:
+            _direcciones.clear()
+    orden = {id(lect[0]): i for i, lect in enumerate(lecturas)}
+    leidas.sort(key=lambda q: orden.get(id(q), len(orden)))
+    logger.debug(f"OCR {NOMBRE_MIXTO}: {len(dudosas)}/{len(lecturas)} líneas al 48px")
+    return leidas
+
+
 def activar() -> bool:
-    """Sustituye dispatch_ocr de manga_translator si MANGASCAN_OCR=ppocr_manga."""
-    if os.environ.get("MANGASCAN_OCR", "").strip().lower() != NOMBRE:
+    """Sustituye dispatch_ocr de manga_translator si MANGASCAN_OCR=ppocr_manga o ppocr_mixto."""
+    modo = os.environ.get("MANGASCAN_OCR", "").strip().lower()
+    if modo not in (NOMBRE, NOMBRE_MIXTO):
         return False
     import manga_translator.manga_translator as mt
 
@@ -260,10 +393,16 @@ def activar() -> bool:
     original = mt.dispatch_ocr
 
     async def dispatch_ocr(ocr_key, image, regions, config=None, device="cpu", verbose=False):
+        umbral = UMBRAL_PROB if config is None or config.prob is None else config.prob
         try:
-            return reconocer(image, regions, UMBRAL_PROB if config is None or config.prob is None else config.prob)
+            if modo == NOMBRE_MIXTO:
+                return await reconocer_mixto(
+                    image, regions,
+                    lambda dudosas: original(ocr_key, image, dudosas, config, device, verbose),
+                    umbral)
+            return reconocer(image, regions, umbral)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"OCR {NOMBRE} falló ({e}); se usa {ocr_key}")
+            logger.warning(f"OCR {modo} falló ({e}); se usa {ocr_key}")
             return await original(ocr_key, image, regions, config, device, verbose)
 
     dispatch_ocr._ppocr = True
@@ -272,5 +411,8 @@ def activar() -> bool:
         lector()   # descarga y compila ya, no en la primera página
     except Exception as e:  # noqa: BLE001
         logger.warning(f"OCR {NOMBRE} no disponible ({e}); se usará el 48px")
-    logger.info(f"OCR: {NOMBRE} (PP-OCRv6 small ajustado a manga)")
+    if modo == NOMBRE_MIXTO:
+        logger.info(f"OCR: {NOMBRE_MIXTO} (PP-OCR manga; el 48px relee las líneas con algún carácter < {umbral_mixto()})")
+    else:
+        logger.info(f"OCR: {NOMBRE} (PP-OCRv6 small ajustado a manga)")
     return True

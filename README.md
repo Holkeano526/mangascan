@@ -587,8 +587,9 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
 | `MANGASCAN_OCR_MODELOS` | `ocr48_enc,ocr48_paso` | Nombres (sin extensión) del encoder y del paso del OCR en OpenVINO, dentro de `/config/models/openvino`. `ocr48_enc_int8m,ocr48_paso_w8` es ~2× más rápido pero cambia ~8 % de las líneas. Ver [INT8](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino). |
 | `MANGASCAN_OCR_COMPARTIR` | `1` | `0` hace que OpenVINO copie las entradas del OCR en cada llamada (como antes: mismo texto, algo más lento). |
-| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px`, `mocr` o `ppocr_manga`. Ver [Modelos de OCR](#modelos-de-ocr). |
-| `MANGASCAN_PPOCR_DIR` | `/config/models/ppocr` | Carpeta del modelo de `MANGASCAN_OCR=ppocr_manga` (se descarga solo). |
+| `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px`, `mocr`, `ppocr_manga` o `ppocr_mixto`. Ver [Modelos de OCR](#modelos-de-ocr). |
+| `MANGASCAN_PPOCR_DIR` | `/config/models/ppocr` | Carpeta del modelo de `MANGASCAN_OCR=ppocr_manga` / `ppocr_mixto` (se descarga solo). |
+| `MANGASCAN_OCR_MIXTO_UMBRAL` | `0.9` | Con `ppocr_mixto`: probabilidad mínima por carácter para quedarse con la lectura de PP-OCR; por debajo, la línea la relee el `48px`. Más alto = más líneas al `48px` (más lento, más parecido al `48px`). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
@@ -620,7 +621,7 @@ Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detecto
 
 ### Modelos de OCR
 
-`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator, o `ppocr_manga`:
+`MANGASCAN_OCR` elige el modelo que lee cada línea de texto. Se puede usar cualquiera de los que trae manga-image-translator, `ppocr_manga` o `ppocr_mixto`:
 
 | Valor | Qué es |
 |---|---|
@@ -629,6 +630,7 @@ Los umbrales están en `_get_config` de `src/translator_engine.py`: `cfg.detecto
 | `32px` | Primer modelo de manga-image-translator, más pequeño. |
 | `mocr` | [manga-ocr](https://github.com/kha-white/manga-ocr) (solo **japonés**). Además ejecuta el `48px` para sacar los colores del texto, así que siempre es más lento que él. Descarga unos 450 MB de Hugging Face la primera vez. |
 | `ppocr_manga` | [PP-OCRv6 small ajustado a manga](https://huggingface.co/fumetodev/PP-OCRv6_small_rec_manga_ONNX) (21 MB, solo **japonés**), en OpenVINO CPU. **~9 veces más rápido** que el `48px` y lee igual el diálogo impreso, pero no es idéntico: en texto diminuto o a mano falla algo más (69 de 79 líneas iguales en la prueba). Los colores se estiman de los píxeles. No sirve para coreano. Ver [docs/investigacion_ocr.md](docs/investigacion_ocr.md). |
+| `ppocr_mixto` | `ppocr_manga` en todas las líneas, y el `48px` relee las que tienen algún carácter dudoso (probabilidad < `MANGASCAN_OCR_MIXTO_UMBRAL`, 0,9). Evita los errores de PP-OCR que cambian el sentido (猥談→装談, も→ゃ, 避妊→遊妊) y conserva donde acierta más que el `48px` (7時, みたい). En 46 páginas japonesas el OCR bajó de 89 s a 31 s (−66 %); en español, −22 %. En coreano casi todo pasa por el `48px` y es un 23 % más lento: ahí conviene `48px`. Ver [el modo mixto](docs/investigacion_ocr.md#modo-mixto-ppocr_mixto). |
 
 Los modelos que faltan se descargan solos en `/config/models` la primera vez que se usan. Un valor desconocido no rompe el arranque: se avisa en el log y se usa `48px`.
 
