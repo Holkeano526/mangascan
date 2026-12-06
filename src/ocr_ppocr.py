@@ -109,6 +109,19 @@ def decodificar_ctc(probs: np.ndarray, chars: list[str]) -> tuple[str, float]:
     return "".join(texto).strip(), (float(np.mean(confs)) if confs else 0.0)
 
 
+def _umbral_otsu(gris: np.ndarray) -> int:
+    """Umbral de Otsu de una imagen uint8 (como cv2.THRESH_OTSU; sin OpenCV)."""
+    hist = np.bincount(gris.ravel(), minlength=256).astype(np.float64)
+    p = hist / hist.sum()
+    w0 = np.cumsum(p)
+    mu = np.cumsum(p * np.arange(256))
+    w1 = 1.0 - w0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        var = (mu[-1] * w0 - mu) ** 2 / (w0 * w1)
+    var[~np.isfinite(var)] = 0.0
+    return int(np.argmax(var))
+
+
 def colores(region: np.ndarray) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Color del texto y del fondo de un recorte RGB, sin red neuronal.
 
@@ -116,10 +129,8 @@ def colores(region: np.ndarray) -> tuple[tuple[int, int, int], tuple[int, int, i
     (en un recorte de línea el fondo ocupa más). Devuelve las medias RGB de
     cada clase, como (fg, bg).
     """
-    import cv2
-    gris = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY)
-    _, mascara = cv2.threshold(gris, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    claro = mascara > 0
+    gris = np.rint(region[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)).astype(np.uint8)
+    claro = gris > _umbral_otsu(gris)
     n_claro = int(claro.sum())
     if n_claro == 0 or n_claro == claro.size:
         media = tuple(int(v) for v in region.reshape(-1, 3).mean(0))
