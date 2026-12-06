@@ -185,6 +185,14 @@ def _instalar_grabacion() -> dict:
     return g
 
 
+def _sincrono(coro):
+    """Ejecuta una corrutina desde código síncrono aunque haya un bucle en marcha
+    (medir_componentes se llama dentro de main(), que ya es async)."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as ex:
+        return ex.submit(asyncio.run, coro).result()
+
+
 def _mejor(f, veces=5) -> float:
     m = 1e9
     for _ in range(veces):
@@ -225,7 +233,7 @@ def medir_componentes(g: dict, n_pag: int) -> None:
     for image, entrada, cfg, rets, dic in datos:
         def correr(fn):
             q = copy.deepcopy(entrada)
-            return asyncio.run(fn(_OCR(rets, dic), image, q, cfg))
+            return _sincrono(fn(_OCR(rets, dic), image, q, cfg))
         a, b = correr(ocr_etapa._infer_original), correr(ocr_etapa._infer_rapido)
         iguales &= [_firma_linea(x) for x in a] == [_firma_linea(x) for x in b]
         t_o += _mejor(lambda: correr(ocr_etapa._infer_original))
@@ -236,7 +244,7 @@ def medir_componentes(g: dict, n_pag: int) -> None:
         textline_merge.quadrilateral_can_merge_region = fn
         out = []
         for lineas, w, h in g["merge"]:
-            regs = asyncio.run(textline_merge.dispatch(copy.deepcopy(lineas), w, h))
+            regs = _sincrono(textline_merge.dispatch(copy.deepcopy(lineas), w, h))
             out.append([_firma_region(r) for r in regs])
         return out
     try:
