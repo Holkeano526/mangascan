@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--lat-max", type=float, default=15.0)
     ap.add_argument("--fast", action="store_true", help="modo rápido (sin inpainting)")
     ap.add_argument("--etiqueta", default="", help="nombre de la configuración, se guarda en el JSON")
+    ap.add_argument("--guardar-render", help="carpeta donde copiar las páginas renderizadas (para comparar imágenes)")
     args = ap.parse_args()
 
     sys.path.insert(0, args.src)
@@ -119,6 +120,11 @@ def main() -> int:
         ))
     finally:
         total = time.perf_counter() - t0
+        if args.guardar_render:
+            destino = Path(args.guardar_render)
+            destino.mkdir(parents=True, exist_ok=True)
+            for f in trabajo.rglob("render/*"):
+                shutil.copy(f, destino / f.name)
         shutil.rmtree(trabajo, ignore_errors=True)
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
 
