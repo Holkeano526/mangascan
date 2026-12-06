@@ -90,7 +90,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`). |
 
 ---
 
@@ -182,7 +182,98 @@ En el NAS la mejora del OCR solo es de ~1,17× (en un PC de escritorio era ~1,4�
 | OCR rápido, en serie (`MANGASCAN_SOLAPAR_OCR=0`) | 131,6 s | 119,8 s | 2,6 GB | idénticas |
 | OCR rápido + solapado con la iGPU (`auto`, OCR con 3 hilos) | 120,8 s | 126,3 s | 2,8 GB | idénticas |
 
-Ganancia de punta a punta: ~7-10 % (unos 135 s → 120-126 s para 8 páginas). El solapamiento no añade casi nada sobre el OCR rápido en serie con 4 CPU: la detección en la iGPU ya es corta y el OCR con 3 hilos es algo más lento. Se deja en `auto` porque libera un núcleo para el resto del NAS sin perder tiempo. El texto de las 35 burbujas es el mismo en los 6 resultados. La memoria no crece: la caché del decodificador ya no reserva 255 posiciones por haz.
+Ganancia de punta a punta: ~7-10 % (unos 135 s → 120-126 s para 8 páginas). El solapamiento no añade casi nada sobre el OCR rápido en serie con 4 CPU: la detección en la iGPU ya es corta y el OCR con 3 hilos es algo más lento. Con un tomo de 24 páginas y el NAS en condiciones comparables, solapar tampoco ganaba y gastaba más CPU: `auto` ya no solapa con menos de 6 CPU (ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)). El texto de las 35 burbujas es el mismo en los 6 resultados. La memoria no crece: la caché del decodificador ya no reserva 255 posiciones por haz.
+
+### Recursos en el NAS: velocidad frente a impacto
+
+¿Cuántas CPU dar a MangaScan y cómo repartirlas para traducir un tomo lo más rápido posible sin frenar el resto del NAS? Se midió en el propio NAS (i5-1135G7, 4 núcleos y 8 hilos, ~11 GB de RAM, ~26 contenedores en marcha) con un tomo de **24 páginas reales** (12 densas de 2059×2880 en japonés y 12 de 1280×1854), con la tubería completa: detección e inpainting en la iGPU, OCR con OpenVINO en CPU y render.
+
+- **Banco:** [`tools/bench_tomo.py`](tools/bench_tomo.py), en un contenedor desechable igual que el de producción (`mangascan-ai:latest`, `/dev/dri`, grupo `render`, `--memory 6g`, mismas variables). La traducción se simula con una espera de 4 s + 0,4 s por burbuja (tope 15 s), parecida a la de DeepSeek en los logs reales. Así no se gasta API y no depende de la red.
+- **Impacto:** [`tools/monitor_nas.py`](tools/monitor_nas.py), en el host durante cada corrida. Mide:
+  - la latencia HTTP de Jellyfin, Immich, Filebrowser y Uptime Kuma, y la de DNS en Pi-hole;
+  - una "sonda de CPU": un bucle fijo de Python en el host;
+  - la presión de CPU (PSI) del host y de cada contenedor: el % del tiempo en que algún proceso esperaba CPU;
+  - la memoria, la swap, la temperatura, la frecuencia, el throttling térmico y la potencia (RAPL).
+- **Condiciones:** antes de cada corrida, el NAS se dejó enfriar por debajo de 80 °C, sin otras mediciones ni trabajos a la vez. El texto leído se comparó con la corrida de producción: **0 burbujas distintas** (de 123) en todas las configuraciones.
+
+| Configuración | `--cpus` | s/página | Tomo de 150 págs. | CPU·s por página | Núcleos medios | Pico de memoria | Swap escrita | PSI CPU host p95 | Sonda CPU p95 | DNS p95 | Jellyfin p95 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| NAS en reposo (sin MangaScan) | — | — | — | — | — | — | 0 | 21 % | 27 ms | 3,3 ms | 6,6 ms |
+| Producción actual: OCR solapado con la iGPU (3 hilos) | 4 | 10,45 / 10,44 | 26 min | 31 | 3,0 | 5,1-5,6 GB | 16-27 MB | 42 % | 56-58 ms | 1,9-3,3 ms | 15-18 ms |
+| **OCR en serie** (`MANGASCAN_SOLAPAR_OCR=0`) | 4 | 10,53 / 10,74 / 11,32 | 27 min | **26** | 2,4 | 4,9-5,3 GB | 0-4 MB | **6-34 %** | 51-65 ms | 1,5-6,1 ms | 15-50 ms |
+| **OCR en serie** | **3** | **11,03** | **28 min** | **22** | 2,0 | 4,9 GB | 0 | **4 %** | 40 ms | 1,3 ms | 22 ms |
+| OCR en serie | 2 | 11,95 | 30 min | 19 | 1,6 | 5,0 GB | 0 | 4 % | 32 ms | 7,3 ms | 17 ms |
+| OCR solapado | 2 | 13,20 | 33 min | 21 | 1,6 | 4,9 GB | 9 MB | 58 % | 330 ms | 6,9 ms | 47 ms |
+| Solapado con 4 hilos de OCR (`MANGASCAN_OCR_HILOS=4`) ¹ | 4 | 11,57 | 29 min | 35 | 3,0 | 5,0 GB | 163 MB | 53 % | 60 ms | 5,2 ms | 18 ms |
+| Solapado con 2 hilos de OCR ¹ | 4 | 12,59 | 31 min | 32 | 2,5 | 5,0 GB | 90 MB | 32 % | 60 ms | 3,4 ms | 21 ms |
+| `MANGASCAN_ADELANTO=2` | 4 | 10,61 | 27 min | 31 | 2,9 | 5,1 GB | 0 | 42 % | 56 ms | 2,4 ms | 24 ms |
+| `MANGASCAN_ADELANTO=5` | 4 | 10,56 | 26 min | 32 | 3,0 | 5,1 GB | 0 | 44 % | 59 ms | 5,9 ms | 28 ms |
+| `MANGASCAN_ADELANTO=5`, en serie | 3 | 11,72 | 29 min | 24 | 2,0 | 5,1 GB | 3 MB | 18 % | 41 ms | 5,5 ms | 29 ms |
+| `cpu_shares` 128 y nice 10 | 4 | 10,63 | 27 min | 32 | 3,0 | 5,2 GB | 0 | 42 % | 58 ms | 1,6 ms | 12 ms |
+| `--memory 5g` | 4 | 10,58 | 26 min | 31 | 3,0 | 5,0 GB (el límite) | 0 | 42 % | 54 ms | 2,3 ms | 12 ms |
+| OCR en la iGPU (`MANGASCAN_OCR_DEVICE=GPU`) | 4 | 15,47 | 39 min | 56 | 3,6 | 5,8 GB | 152 MB | 50 % | 80 ms | 5,4 ms | 26 ms |
+
+¹ Corridas de la primera tanda, que empezaron sin enfriar el NAS. La misma configuración de producción salió entonces a 11,77 s/página, frente a 10,45 con el NAS frío: compáralas solo entre sí.
+
+"Tomo de 150 págs." = s/página × 150, con páginas como las de la prueba. "Swap escrita" = páginas que el host sacó a swap durante la corrida. Los p95 son el percentil 95 de muestras cada 1-2 s. Se descartó una corrida (en serie con `ADELANTO=5` y 4 CPU, 19 s/página): coincidió con algo ajeno a MangaScan que llevó 1 GB a swap y bajó la CPU a 0,9 GHz.
+
+**Qué se ve:**
+
+1. **El límite es el calor, no las CPU.** En reposo la CPU del NAS ya está a ~79 °C. Con cualquier configuración, MangaScan la lleva a 91-92 °C (máximo 94-98 °C). El paquete pasa un 35-50 % del tiempo con *throttling* térmico, con solo ~11-12 W de media (el límite de potencia es 28 W): la CPU se frena porque no puede disipar más calor, no por consumo. Por eso pasar de 2 a 4 CPU acelera poco: 11,95 → ~10,5 s/página (+14 %), a cambio de gastar un 40-60 % más de CPU.
+2. **Solapar el OCR no compensa con 4 CPU o menos.** Con 4 CPU, solapado y en serie van igual de rápido (10,45 frente a ~10,8 s/página, dentro del ruido). En serie se gasta un ~20 % menos de CPU (26 frente a 31 CPU·s por página), apenas sale nada a swap y la presión de CPU del host baja de ~42 % a 6-34 %. Con 2 CPU, solapar es un 10 % más lento. Motivo: el OCR en su hilo se pelea con la detección y el render (que también tienen parte en CPU) por los núcleos y por el margen térmico. Por eso `auto` ya no solapa con menos de 6 CPU (ver abajo).
+3. **Los demás servicios no se frenan de forma notable con ninguna configuración.** Las medianas de DNS (0,5-0,6 ms), Jellyfin (4-5 ms) e Immich (2-3 ms) son las del reposo. Los p95 suben de unos pocos ms a 15-50 ms, que no se nota. La PSI de CPU de Jellyfin, Immich, Pi-hole y qBittorrent se queda en 0-0,5 % (p95): `cpu_shares: 512` ya les da prioridad sobre MangaScan cuando compiten. Bajarlo a 128 (y nice 10) no cambió nada, porque no había competencia que repartir.
+4. **Memoria:** el contenedor llega a 4,9-5,6 GB, de los que ~3,6 GB son del proceso (modelos y páginas en curso) y el resto, búferes de la iGPU y caché de archivos. Con `--memory 5g` el pico se queda justo en el límite, sin perder velocidad ni salir a swap, pero sin margen para páginas más grandes: mejor 6 GB. La memoria disponible del host baja de ~7,3 GB a ~2,9 GB durante el tomo.
+5. **`MANGASCAN_ADELANTO`** (2, 3 o 5) no cambia nada con 4 CPU, y con 3 CPU, 5 es algo peor. Se queda en 3.
+6. **OCR en la iGPU:** un 50 % más lento, con casi el doble de CPU y más memoria. La iGPU ya está ocupada con la detección y el inpainting. `AUTO` (OpenVINO en CPU) sigue siendo lo mejor.
+
+**Configuración recomendada** para el contenedor `mangascan-ai` (receta de OMV; aplícala tú, este PR no toca los compose):
+
+```yaml
+    cpus: 3                 # 11,0 s/página (~28 min por tomo de 150); 4 CPU solo ganan ~4 %
+    mem_limit: 6g           # pico medido 4,9-5,6 GB (con 5g toca el límite)
+    cpu_shares: 512         # los demás contenedores (1024) tienen prioridad cuando compiten
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "992"
+    environment:
+      # Quita OMP_NUM_THREADS y MKL_NUM_THREADS (o ponlos a "auto"): src/recursos.py los
+      # iguala a las CPU del contenedor. Si los dejas a 4 con cpus: 3, se bajan a 3 con un aviso.
+      - MANGASCAN_SOLAPAR_OCR=auto   # con < 6 CPU = en serie (el valor por defecto)
+      - MANGASCAN_ADELANTO=3         # el valor por defecto
+      - MANGASCAN_OCR_DEVICE=AUTO    # el valor por defecto: OpenVINO en CPU
+```
+
+- **`cpus: 3`** es el punto dulce: solo un 2-5 % más lento que con 4, con un 30 % menos de CPU por página y un núcleo entero libre para el resto del NAS.
+- **`cpus: 4`** (como ahora) es el más rápido (~10,5-10,8 s/página). Con el código de este PR también va en serie, así que gasta menos CPU que antes sin perder velocidad.
+- **`cpus: 2`** es la opción más discreta: +14 % de tiempo (~30 min por tomo).
+
+En los tres casos no hace falta tocar nada más: con `OMP_NUM_THREADS` sin definir, los hilos siguen a `cpus`.
+
+> ⚠️ **Calor.** El NAS ya está a ~79 °C en reposo y llega a 91-98 °C con MangaScan, con *throttling* térmico entre un tercio y la mitad del tiempo. La CPU se protege sola, así que no es peligroso a corto plazo, pero:
+> - mientras dura, todo el NAS va más lento: también Jellyfin, Immich y los demás;
+> - el calor sostenido acorta la vida del equipo.
+>
+> Ninguna configuración de software lo evita: hasta con 2 CPU llega a 91-92 °C. Es lo que más rendimiento daría:
+> 1. **Mejorar la refrigeración:** limpiar el polvo del disipador y del ventilador, dejar hueco alrededor del equipo y renovar la pasta térmica si tiene años. Si deja de frenarse, MangaScan (y todo lo demás) irá más rápido sin cambiar nada.
+> 2. Si no se puede, `cpus: 2` o `cpus: 3` acortan el tiempo a máxima temperatura por página procesada (menos CPU·s por página), aunque el tomo dure algo más.
+>
+> Para comprobarlo: la temperatura está en `cat /sys/class/thermal/thermal_zone*/temp` (en milésimas de grado), y `tools/monitor_nas.py` da también el % de throttling.
+
+**Repetir las mediciones** (en el NAS, con el servicio libre):
+
+```bash
+mkdir -p /tmp/bench-tomo/{pags,out}   # copia aquí unas 20-30 páginas PNG del tomo, en pags/
+python3 /datos/src/mangascan/tools/monitor_nas.py --salida /tmp/bench-tomo/out/impacto.json --parar /tmp/bench-tomo/parar &
+docker run --rm --name bench-tomo --cpus 3 --memory 6g --cpu-shares 512 --device /dev/dri --group-add 992 \
+  --user 1000:100 -e HOME=/tmp -e XDG_CACHE_HOME=/config/cache -e TORCH_HOME=/config/cache/torch \
+  -v /datos/appdata/mangascan/config:/config -v /datos/src/mangascan:/repo:ro \
+  -v /tmp/bench-tomo/pags:/pags:ro -v /tmp/bench-tomo/out:/out \
+  --entrypoint python mangascan-ai:latest /repo/tools/bench_tomo.py /pags --src /repo --salida /out/tomo.json
+touch /tmp/bench-tomo/parar; wait
+```
+
+`--comparar otro.json` cuenta las burbujas cuyo texto cambia respecto a otra corrida.
 
 
 ### Etapa de OCR completa (`ocr_etapa.py`)
@@ -370,12 +461,68 @@ Las dos mejoras conviven:
 
 - `ocr_rapido.py` cambia el método de la clase.
 - OpenVINO sustituye ese método en el modelo ya cargado, y si un lote falla, ese lote vuelve al método rápido de PyTorch.
-- La red de OpenVINO se compila al cargar el OCR, cuando el orquestador ya decidió si solapa el OCR con la iGPU (`MANGASCAN_SOLAPAR_OCR`). Por eso usa los mismos hilos que el OCR de PyTorch: `MANGASCAN_OCR_HILOS`, o uno menos que el total al solapar.
+- La red de OpenVINO se compila al cargar el OCR, cuando el orquestador ya decidió si solapa el OCR con la iGPU (`MANGASCAN_SOLAPAR_OCR`). Por eso usa los mismos hilos que el OCR de PyTorch: `MANGASCAN_OCR_HILOS`, o uno menos que el total al solapar (sin solapar, todos).
 - Con `MANGASCAN_OCR` distinto de `48px`, OpenVINO no actúa.
 
 En un PC con Ryzen 7 5700X (4 hilos), 10 páginas con 310 líneas pasaron de 41,7–44,9 s a 23,9–28,4 s, también con 0 diferencias.
 
-> **Aviso de OpenVINO 2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
+> **Aviso de OpenVINO 2026.4/2026.5 en CPU:** su caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY`) reutiliza mal algún kernel tras muchas llamadas con formas distintas. Un paso del decodificador devolvía basura: haces que nunca terminaban y texto vacío. Se reprodujo también con la 2026.4.1 de la imagen del NAS. `ocr_openvino.py` la desactiva en CPU, y con eso el texto coincide. Si la iGPU mostrara algo parecido, la verificación del paso 2 lo detecta.
+
+#### Acelerar las redes del OCR en CPU: INT8 y ajustes de OpenVINO
+
+Se midió en el NAS qué parte del OCR en OpenVINO pesa más y qué se puede acelerar sin cambiar el texto. `tools/verificar_ocr_openvino.py` desglosa ahora el tiempo de cada red. En 10 páginas en japonés con `--cpus 2`, **el encoder se lleva el ~88 % del tiempo** (≈55 s de ≈62 s), el paso del decodificador ≈8 s, y el Python del *beam search* casi nada.
+
+**Por defecto (sin pérdida): `share_inputs`.** OpenVINO copiaba en cada llamada todas las entradas de numpy. En el paso del decodificador eso son decenas de MB por carácter (la memoria del encoder y la caché de claves y valores). Ahora las lee sin copiar. Da el mismo texto y el mismo color en todas las líneas, y ahorra un ~5–7 %. `MANGASCAN_OCR_COMPARTIR=0` vuelve a copiar.
+
+**Opcional (cambia algo de texto): encoder en INT8.** `tools/cuantizar_ocr_openvino.py` cuantiza con NNCF calibrando con líneas reales de manga (24 páginas de los dos tomos, distintas de las de la prueba). El encoder en INT8 lee el OCR **~2 veces más rápido**, pero cambia ~8 % de las líneas. Está **desactivado**: solo se usa con `MANGASCAN_OCR_MODELOS`.
+
+Medido en el NAS (i5-1135G7, OpenVINO 2026.4.1) en contenedores desechables, sin trabajos en curso, con espera hasta < 80 °C antes de cada tanda y el mejor tiempo de 2 repeticiones. Solo el OCR, sin detección. La referencia es OpenVINO FP32, que da el mismo texto que PyTorch en las 447 líneas:
+
+| OCR 48px, s/página | JA, 10 págs. (170 líneas), 2 CPU | ES, 6 págs. (277 líneas), 2 CPU | JA, 4 CPU | Líneas con texto distinto |
+|---|---|---|---|---|
+| PyTorch con `ocr_rapido.py` | 8,25–9,67 | 11,93 | 7,92 | 0 |
+| OpenVINO FP32, antes (copia las entradas) | 6,26–6,60 | 8,99 | 5,07 | 0 |
+| **OpenVINO FP32, ahora (`share_inputs`)** | **5,76–6,27** | **8,40** | **4,79** | **0** (y 0 colores) |
+| encoder INT8 (`ocr48_enc_int8m`) | 2,96 | 4,67 | — | 14 + 24 = 38 de 447 (8,5 %) |
+| encoder INT8 + paso con pesos INT8 (`ocr48_enc_int8m,ocr48_paso_w8`) | 2,86 | 4,26 | **2,37** | 14 + 23 = 37 de 447 (8,3 %) |
+| solo el paso con pesos INT8 (`ocr48_paso_w8`) | 6,22 | 8,54 | 4,91 | 1 + 1 = 2 de 447 |
+
+Los tiempos varían un ~5 % entre tandas, porque el NAS sigue sirviendo a los demás contenedores. Por eso algunas celdas dan un intervalo.
+
+Qué cambia el INT8: casi siempre puntuación (`ENTRADA...` → `ENTRADA..`, `ABURRIDO.` → `ABURRIDO`) o una letra parecida (`jDESCUENTO` → `iDESCUENTO`, `許観` → `評観`). En la letra diminuta, como la de la página de notas del autor en japonés, a veces una línea dudosa desaparece o aparece. Los colores del texto cambian en casi todas las líneas, aunque solo un poco. Si se acepta eso a cambio de la mitad de tiempo de OCR:
+
+```bash
+# 1) Datos de calibración (la primera llamada solo los guarda), en una carpeta de pruebas
+docker run --rm --memory 4g --cpus 2 --cpu-shares 512 --user 1000:100 \
+  -e HOME=/tmp -e OMP_NUM_THREADS=2 -e PYTHONPATH=/nncf \
+  -v /datos/appdata/mangascan/config:/config:ro -v /ruta/nncf:/nncf:ro -v /ruta/pruebas:/salida \
+  -v /datos/src/mangascan:/src:ro -v /ruta/pdfs:/pdf:ro \
+  --entrypoint python mangascan-ai:latest /src/tools/cuantizar_ocr_openvino.py \
+    /pdf/tomo_ja.pdf:100-112 /pdf/tomo_es.pdf:40-50 --salida /salida
+# 2) Una llamada por variante (cada una cabe en 4 GB), con el mismo docker run:
+#      ... cuantizar_ocr_openvino.py x --salida /salida --variantes enc_int8m
+#      ... cuantizar_ocr_openvino.py x --salida /salida --variantes paso_w8
+# 3) Comprobar con verificar_ocr_openvino.py (-e MANGASCAN_OV_DIR=/salida, con los IR FP32 copiados allí):
+#      --modos "CPU,CPU@enc=ocr48_enc_int8m@paso=ocr48_paso_w8"
+# 4) Copiar ocr48_enc_int8m.* y ocr48_paso_w8.* a /config/models/openvino/ y fijar
+#      MANGASCAN_OCR_MODELOS=ocr48_enc_int8m,ocr48_paso_w8
+```
+
+NNCF no viene en la imagen: `pip install --target /ruta/nncf nncf`, y después se borran de esa carpeta `numpy`, `scipy`, `networkx`, `packaging`, `psutil` y `safetensors` para usar los de la imagen. Calibrar todo en un solo proceso superaba los 4 GB. Por eso la primera llamada solo guarda los datos (`calib_ocr48.pkl`, ~700 MB) y sale, y cada variante se cuantiza después en otro proceso, sin PyTorch cargado. Cada variante del encoder tarda ~3 min en el NAS; las de solo pesos, segundos. El script se niega a escribir en `/config/models/openvino`.
+
+**Lo que se probó y no se usa** (todo medido igual, en JA con 2 CPU):
+
+| Prueba | Resultado |
+|---|---|
+| Encoder INT8 dejando en FP32 el transformer (`int8c`), también las depthwise 7×7 (`int8p`), o con SmoothQuant (`int8t`) | La misma pérdida (10–16 líneas) y algo menos de velocidad (2,9–3,4 s/pág). La pérdida viene de las convoluciones del ConvNeXt, no de una capa concreta. |
+| Encoder INT8 sin preset MIXED (`int8`) | Igual de rápido que `int8m`; 17 + 23 líneas distintas. |
+| Encoder con solo los pesos en INT8 (`compress_weights`) | Sin ganancia (6,31 s/pág): solo comprime las MatMul, y lo caro son las convoluciones. 6 líneas distintas. |
+| Paso INT8 completo / pesos INT4 (grupos de 64) | El mismo ahorro que `paso_w8` (≈1,5 s de 8), con 2 y 8 líneas distintas. |
+| `PERFORMANCE_HINT=THROUGHPUT` | 1,56 veces más lento (9,75 s/pág): reparte los hilos en varios *streams*, y el OCR hace una sola petición cada vez. |
+| `ENABLE_CPU_PINNING=NO`, `ENABLE_HYPER_THREADING=NO`, `SCHEDULING_CORE_TYPE=PCORE_ONLY` | Dentro del ruido (6,02–6,44 frente a 6,24 s/pág). Se deja lo de por defecto. |
+| Caché de formas dinámicas (`CPU_RUNTIME_CACHE_CAPACITY=5000`) solo en el encoder | Sin ganancia (6,53 s/pág). En el paso reproduce el fallo del aviso de arriba. |
+
+Ni las peticiones asíncronas ni las formas estáticas tienen sentido aquí. El *beam search* encadena los pasos, y cada uno necesita el resultado del anterior. Las formas (ancho de línea, número de haces vivos, longitud de la caché) cambian en cada llamada. El relleno sobrante del encoder lo recorta otra rama (beam search y lotes), y ese ahorro se suma a este. Con `MANGASCAN_OCR_MODELOS`, los modos `CPU@...` del verificador y las propiedades `enc.X`/`paso.X` se pueden repetir estas pruebas con otras versiones de OpenVINO.
 
 ### Imagen congelada (despliegue en NAS)
 
@@ -394,14 +541,16 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_GPU` | `1` | `0` desactiva la iGPU. |
 | `MANGASCAN_OCR_DEVICE` | `AUTO` | Dónde corre el OCR `48px` (solo ese modelo): `AUTO` (OpenVINO CPU → PyTorch), `GPU` (iGPU → PyTorch), `CPU` (igual que `AUTO`) o `TORCH` (el original). |
 | `MANGASCAN_OCR_PRECISION` | `f32` | Precisión del OCR en la iGPU: `f32` o `f16`. En CPU siempre es `f32`. |
+| `MANGASCAN_OCR_MODELOS` | `ocr48_enc,ocr48_paso` | Nombres (sin extensión) del encoder y del paso del OCR en OpenVINO, dentro de `/config/models/openvino`. `ocr48_enc_int8m,ocr48_paso_w8` es ~2× más rápido pero cambia ~8 % de las líneas. Ver [INT8](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino). |
+| `MANGASCAN_OCR_COMPARTIR` | `1` | `0` hace que OpenVINO copie las entradas del OCR en cada llamada (como antes: mismo texto, algo más lento). |
 | `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px` o `mocr`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
-| `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU; `1` siempre; `0` nunca. |
+| `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
 | `MANGASCAN_ETAPA_RAPIDA` | `1` | `0` quita los parches de `ocr_etapa.py` (colores, agrupado en burbujas, líneas degeneradas). Mismo resultado, algo más lento. |
 | `MANGASCAN_DET_BILATERAL` | — | `reducido`: filtro bilateral del detector tras reducir la página. ~1,5 s menos por página de más de 2048 px, pero **cambia el texto de ~7 % de las burbujas**. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
-| `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` | Hilos de inferencia en CPU. Iguálalos a las CPU asignadas y a los núcleos **físicos**: con más hilos que CPU, el contenedor se frena a sí mismo. |
+| `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `auto` | Hilos de inferencia en CPU. Sin definir o `auto`: min(CPU del contenedor, núcleos físicos), leyendo la cuota de `cpus:` del cgroup (`src/recursos.py`). Un número mayor que las CPU del contenedor se baja a esas CPU con un aviso: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)
 
