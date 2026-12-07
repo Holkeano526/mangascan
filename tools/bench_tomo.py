@@ -46,6 +46,24 @@ def _cgroup(nombre: str) -> str | None:
         return None
 
 
+def _igpu_inpainting() -> float | None:
+    """Segundos que el modelo de inpainting pasó en la iGPU (suma de llamadas)."""
+    try:
+        from src.aceleracion import _estado
+        return round(_estado["t_inp"], 1) if _estado["inp_gpu"] else None
+    except ImportError:
+        return None
+
+
+def _inpaint_bloques() -> dict | None:
+    try:
+        from src.inpaint_rapido import estadisticas
+    except ImportError:
+        return None
+    e = estadisticas()
+    return e if e["paginas"] else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paginas", help="carpeta con las imágenes del tomo")
@@ -57,6 +75,7 @@ def main() -> int:
     ap.add_argument("--lat-max", type=float, default=15.0)
     ap.add_argument("--fast", action="store_true", help="modo rápido (sin inpainting)")
     ap.add_argument("--etiqueta", default="", help="nombre de la configuración, se guarda en el JSON")
+    ap.add_argument("--guardar-render", help="carpeta donde copiar las páginas renderizadas (para compararlas)")
     args = ap.parse_args()
 
     sys.path.insert(0, args.src)
@@ -72,7 +91,7 @@ def main() -> int:
     from src.translator_engine import TraductorMangaOptimizado as T
 
     textos: dict[str, list[str]] = {}
-    etapas = {"deteccion": 0.0, "ocr": 0.0, "render": 0.0}
+    etapas = {"deteccion": 0.0, "ocr": 0.0, "render": 0.0, "inpainting": 0.0}
 
     def _cronometrar(nombre, f):
         async def envuelta(self, img_path, *a, **k):
@@ -86,6 +105,27 @@ def main() -> int:
     T.detectar_lineas = _cronometrar("deteccion", T.detectar_lineas)
     T._leer = _cronometrar("ocr", T._leer)
     T.renderizar_pagina = _cronometrar("render", T.renderizar_pagina)
+
+    # Inpainting (parte del render): el de manga-image-translator y el por bloques
+    def _cronometrar_inp(f):
+        async def envuelta(*a, **k):
+            t = time.perf_counter()
+            try:
+                return await f(*a, **k)
+            finally:
+                etapas["inpainting"] += time.perf_counter() - t
+        return envuelta
+
+    try:
+        from manga_translator import MangaTranslator
+        MangaTranslator._run_inpainting = _cronometrar_inp(MangaTranslator._run_inpainting)
+    except ImportError:
+        pass
+    try:
+        from src import inpaint_rapido
+        inpaint_rapido._inpaint = _cronometrar_inp(inpaint_rapido._inpaint)
+    except ImportError:
+        pass
 
     traducir_original = T.traducir_pagina
 
@@ -119,6 +159,12 @@ def main() -> int:
         ))
     finally:
         total = time.perf_counter() - t0
+        if args.guardar_render:
+            dest = Path(args.guardar_render)
+            dest.mkdir(parents=True, exist_ok=True)
+            # El orquestador borra las páginas al armar el PDF: se guarda el PDF
+            for f in [*trabajo.rglob("*_es.*"), *trabajo.glob("*.pdf")]:
+                shutil.copy2(f, dest / f.name)
         shutil.rmtree(trabajo, ignore_errors=True)
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
 
@@ -143,6 +189,8 @@ def main() -> int:
         "entorno": {k: os.environ[k] for k in sorted(os.environ) if k.startswith(("MANGASCAN_", "OMP_", "MKL_"))},
         "cpu_max_cgroup": _cgroup("cpu.max"),
         "burbujas": sum(len(v) for v in textos.values()),
+        "igpu_inpainting_s": _igpu_inpainting(),
+        "inpaint_bloques": _inpaint_bloques(),
         "textos": textos,
     }
 
