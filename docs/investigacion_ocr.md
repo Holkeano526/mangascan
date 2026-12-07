@@ -15,6 +15,7 @@ Diciembre de 2026. Se buscaron OCR de japonés para manga, en otros proyectos y 
 - **Los demás candidatos no ganan:**
   - Son más lentos (manga-ocr 2025, 48px CTC).
   - O pierden texto: el PP-OCRv6 de serie se come los kana pequeños; NDLOCR-Lite falla con los signos de sonorización.
+- **En producción** se usa el modo mixto (`ppocr_mixto`, sección [Modo mixto](#modo-mixto-ppocr_mixto)). El resumen de toda la optimización está en [optimizacion_dic2026.md](optimizacion_dic2026.md).
 
 ## 1. Candidatos
 

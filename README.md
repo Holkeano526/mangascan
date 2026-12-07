@@ -110,6 +110,41 @@ Medido en un NAS con **Intel Core i5-1135G7** (4 núcleos, iGPU Iris Xe) y 4 CPU
 
 Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con OpenVINO lo acelera; ver [OCR con OpenVINO](#ocr-con-openvino-opcional).
 
+### Optimización de diciembre de 2026 (OCR y tubería, 2 CPU)
+
+Medido en el mismo NAS con el tomo de prueba de 24 páginas (12 en japonés y 12 en español; `tools/bench_tomo.py`, traducción simulada):
+
+| Estado | CPU | s/página | CPU·s/página | Solo OCR |
+|---|---|---|---|---|
+| Inicio (OCR `48px` en PyTorch) | 4 | 14,2 | 41,6 | ~10,0 s |
+| OpenVINO, decodificación y etapa de OCR sin pérdida (#6–#13) | 2 | 11,9 | 19,4 | 6,1 s |
+| Modo mixto `ppocr_mixto` (#14, #15) | 2 | 11,4 | 17,5 | 4,2 s |
+| Corte del `48px`, máscara y render rápidos (#16, #18, #19) | 2 | ~10,0 | ~15,0 | ~3,7 s |
+| + inpainting por bloques (#17) | 2 | ~9,1 | ~14,0 | ~3,7 s |
+
+En total, cada página tarda **~30 % menos** y gasta **~64 % menos CPU**, con la mitad de núcleos (con 4, el NAS llegaba a 91–98 °C). Las dos últimas filas suman lo que midió cada PR por separado.
+
+**Con traducción real** (DeepSeek, 46 páginas):
+- El modo mixto bajó de 274 s a 211 s (−23 %), con el 90 % de las burbujas idénticas al `48px`.
+- Después, la temperatura del NAS pesa más que el código: la misma mitad tarda entre 179 y 224 s según lo caliente que esté.
+
+Historial completo, cifras, qué se descartó (Rust incluido) y cómo se midió: [docs/optimizacion_dic2026.md](docs/optimizacion_dic2026.md).
+
+**Configuración del NAS en producción** (receta de Compose de OMV):
+
+```yaml
+    cpus: "2.0"
+    mem_limit: 6g
+    environment:
+      - OMP_NUM_THREADS=2
+      - MKL_NUM_THREADS=2
+      - MANGASCAN_DETECTOR=auto        # detector e inpainting en la iGPU
+      - MANGASCAN_SOLAPAR_OCR=0
+      - MANGASCAN_OCR=ppocr_mixto
+      - MANGASCAN_INPAINT_BLOQUES=1
+      - MANGASCAN_ADELANTO=6
+```
+
 **Cómo se comprobó la calidad:**
 
 | Componente | Comparado con PyTorch en CPU |
@@ -761,9 +796,9 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px`, `mocr`, `ppocr_manga` o `ppocr_mixto`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_PPOCR_DIR` | `/config/models/ppocr` | Carpeta del modelo de `MANGASCAN_OCR=ppocr_manga` / `ppocr_mixto` (se descarga solo). |
 | `MANGASCAN_OCR_MIXTO_UMBRAL` | `0.9` | Con `ppocr_mixto`: probabilidad mínima por carácter para quedarse con la lectura de PP-OCR; por debajo, la línea la relee el `48px`. Más alto = más líneas al `48px` (más lento, más parecido al `48px`). |
-| `MANGASCAN_INPAINT_BLOQUES` | `0` | `1`: inpainting por bloques (globos lisos rellenados de color, modelo solo donde hace falta). Ver [Inpainting por bloques](#inpainting-por-bloques-inpaint_rapidopy). |
+| `MANGASCAN_INPAINT_BLOQUES` | `0` | `1`: inpainting por bloques (globos lisos rellenados de color, modelo solo donde hace falta). Activado en el NAS. Ver [Inpainting por bloques](#inpainting-por-bloques-inpaint_rapidopy). |
 | `MANGASCAN_INPAINT_TOL`, `_FUERA`, `_STD`, `_ESTRUCTURA`, `_RECORTES` | `16`, `0.004`, `5`, `0.25`, `0.8` | Umbrales del inpainting por bloques: tolerancia de color (0-255); fracción máxima del anillo distinta del fondo; desviación máxima del fondo; fracción máxima del anillo ocupada por bordes; área máxima de los recortes respecto a la página (por encima, página entera). |
-| `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
+| `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). En el NAS se usa `6`: con 3, la tubería esperaba a DeepSeek 12–20 s cada 46 páginas; con 6, 0–1 s. Cada página de más mantiene viva su máscara: si la memoria se acerca al límite, bajar a 4–5. |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
 | `MANGASCAN_RENDER_RAPIDO` | `1` | `0` vuelve al render del texto original de manga-image-translator (misma imagen, más lento). Ver [Render del texto](#render-del-texto-render_textopy). |

@@ -23,8 +23,13 @@ services:
       # de las librerías ML (PyTorch/OpenMP) al evitar saltos de hilo entre núcleos.
       - OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
       - MKL_NUM_THREADS=${MKL_NUM_THREADS:-4}
-      # Modelo de OCR: 48px (por defecto), 48px_ctc, 32px o mocr (ver README)
+      # Modelo de OCR: 48px (por defecto), 48px_ctc, 32px, mocr, ppocr_manga o
+      # ppocr_mixto (ver README). En el NAS se usa ppocr_mixto: OCR ~-66 % en japonés.
       - MANGASCAN_OCR=${MANGASCAN_OCR:-48px}
+      # Inpainting por bloques (globos lisos sin modelo) y traducciones en vuelo:
+      # en el NAS, 1 y 6 (ver docs/optimizacion_dic2026.md)
+      # - MANGASCAN_INPAINT_BLOQUES=1
+      # - MANGASCAN_ADELANTO=6
     volumes:
       # Datos de entrada (PDFs a subir) y salida (Traducciones y logs temporales)
       - ./data:/app/data
