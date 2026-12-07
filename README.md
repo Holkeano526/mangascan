@@ -87,11 +87,12 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
 | `src/render_texto.py` | Escribe el texto traducido en la página (renderer `manga2eng_pillow` de MIT) ~3× más rápido con la **misma imagen píxel a píxel**: fuentes y medidas en caché, sin copias de la página entera. Ver [Render del texto](#render-del-texto-render_textopy). |
+| `src/mascara_rapida.py` | Refinado de la máscara de texto (`complete_mask`) ~2,8× más rápido con la **misma máscara bit a bit**. Ver [Refinado de máscara](#refinado-de-máscara-mascara_rapidapy). |
 | `src/ocr_etapa.py` | Lo que rodea a las redes en la etapa de detección + OCR, con **resultado idéntico**: colores en numpy, agrupado en burbujas con prefiltro, entrada del detector sin copias. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`) y el render del texto (`perfil_render.py`, `comparar_render.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`); medir el refinado de máscara (`bench_mascara.py`), un tomo entero (`bench_tomo.py`), comparar páginas renderizadas (`comparar_render.py`) y perfilar el render del texto (`perfil_render.py`). |
 
 ---
 
@@ -115,7 +116,8 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con
 | Detector en iGPU | 0 de 220 cajas de texto perdidas, sin falsos positivos |
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
-| Render del texto (`render_texto.py`) | 24 páginas del tomo de prueba idénticas píxel a píxel (medido en el NAS) |
+| Render del texto (`render_texto.py`) | las 22 páginas con texto del tomo de prueba idénticas píxel a píxel (medido en el NAS) |
+| Refinado de máscara (`mascara_rapida.py`) | misma máscara bit a bit y páginas finales idénticas píxel a píxel en las 22 páginas con texto del tomo de prueba (medido en el NAS) |
 | OCR con OpenVINO en CPU | mismo texto y color en todas las líneas: 313 en el NAS y 467 en un PC |
 | Etapa de OCR (`ocr_etapa.py`) | 407 líneas y 128 burbujas de 16 páginas con las mismas cajas, texto, probabilidad y colores (medido en el NAS) |
 | OCR rápido (`ocr_rapido.py`) | 521 líneas de 27 páginas con el mismo texto, la misma probabilidad (bit a bit) y los mismos colores (medido en el NAS) |
@@ -361,6 +363,52 @@ docker run --rm --name bench-etapa --memory 4g --cpus 2 --cpu-shares 512 --user 
 
 `--comparar a.pkl b.pkl` compara dos firmas (por ejemplo, con `MANGASCAN_ETAPA_RAPIDA=0` y sin ella).
 
+### Refinado de máscara (`mascara_rapida.py`)
+
+Antes de borrar el texto, manga-image-translator afina la máscara del detector (`complete_mask` en `mask_refinement/text_mask_utils.py`). Primero asigna cada trazo de la máscara a una línea de texto y luego afina la máscara de cada línea con un CRF denso (pydensecrf). En un perfil de CPU del tomo de prueba era el ~9 % del tiempo activo. Medido parte por parte, casi todo se iba en trabajo que se podía ahorrar:
+
+- **Filtro bilateral de la página entera** (`cv2.bilateralFilter(img, 17, 80, 80)`), aunque el CRF solo lee los recortes de las líneas. Ahora se filtra solo cada recorte, más un margen de 8 px (el radio del filtro). En imágenes de 8 bits cada píxel filtrado depende solo de los vecinos a ≤ 8 px: los pesos de color salen de una tabla fija, sin estadísticas de la imagen. En el borde de la página el recorte llega hasta el borde y se refleja igual que antes, así que cada píxel usado sale con el mismo valor. Los recortes que se solapan (líneas del mismo globo) se filtran juntos si eso ahorra área.
+- **Bucle trazo × línea con shapely**, uno a uno en Python (intersección, área, centroide y distancia de cada uno de los cientos de trazos contra cada línea). Ahora solo se calcula la intersección de los pares cuyas cajas se tocan: en el resto da 0, igual que en GEOS. Se usan las funciones vectorizadas de shapely 2 (las mismas operaciones de GEOS, con los mismos argumentos en el mismo orden), y las distancias solo para los trazos que las necesitan.
+- El CRF, las dilataciones y la unión final son el código original.
+
+**El resultado es el mismo bit a bit.** `tools/bench_mascara.py` captura lo que recibe el refinado en cada página (con la detección y el OCR reales) y lo repite con el código original y con el nuevo. En el tomo de prueba (12 páginas en japonés de 2880×2003 px y 12 en español de 1280×1854 px; 2 de ellas sin texto, que la tubería no refina) **las 22 máscaras salen idénticas**. Medido en el NAS (2 CPU, mejor de 3):
+
+| Refinado de máscara (s/página) | Original | `mascara_rapida.py` |
+|---|---|---|
+| Filtro bilateral | 0,374 | 0,074 |
+| Asignación de trazos (shapely) y resto | ~0,14 | ~0,016 |
+| CRF (pydensecrf) | 0,133 | 0,133 |
+| **Total** (`dispatch` completo) | **0,673** | **0,243 (2,8×)** |
+| — páginas en español | 0,414 | 0,084 (4,9×) |
+| — páginas en japonés | 0,889 | 0,376 (2,4×) |
+
+Tomo completo (`tools/bench_tomo.py`, 24 páginas, traducción simulada, 2 CPU, OCR `ppocr_mixto`, en serie). Las corridas se intercalaron y se esperó a que la CPU bajara de 80 °C antes de cada una:
+
+| Corrida | s/página | CPU·s/página | Render (s, 24 págs.) | Burbujas distintas |
+|---|---|---|---|---|
+| Original 1 (`MANGASCAN_MASCARA_RAPIDA=0`) | 11,20 | 17,34 | 80,2 | — |
+| **Rápida 1** | **10,74** | **16,38** | **67,2** | 0 |
+| Original 2 | 10,99 | 16,98 | 78,6 | — |
+| **Rápida 2** | **10,90** | **16,49** | **73,5** | 0 |
+| Original 3 | 10,86 | 16,78 | 76,4 | — |
+| **Rápida 3** | **10,65** | **16,28** | **66,1** | 0 |
+| **Media** | 11,02 → **10,76 (−2,3 %)** | 17,03 → **16,38 (−3,8 %)** | 78,4 → **68,9** (−0,39 s/página) | 0 |
+
+En el tercer par se guardaron las páginas finales de los dos modos (`bench_tomo.py --guardar-render`) y se compararon con `tools/comparar_render.py`: **las 22 páginas renderizadas son idénticas píxel a píxel** (las 2 sin texto se copian tal cual).
+
+El ahorro de CPU es mayor que el de tiempo porque el filtro bilateral de OpenCV usaba los 2 hilos. El CRF es ahora más de la mitad de lo que queda (0,13 s/página, ~1 % del total). Saltarlo en los globos lisos o bajarle la resolución cambiaría la máscara, y con tan poca ganancia no compensa añadir una opción con pérdida.
+
+```bash
+# 1) Capturar (detección + OCR reales) y 2) medir y comparar, en un contenedor desechable
+docker run --rm --cpus 2 --memory 6g --cpu-shares 512 --device /dev/dri --group-add 992 --user 1000:100 \
+  -e HOME=/tmp -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 -e MANGASCAN_OCR=ppocr_mixto \
+  -v /datos/appdata/mangascan/config:/config:ro -v /ruta/del/codigo:/bench:ro -v /ruta/paginas:/pags:ro -v /tmp/salida:/out \
+  -w /bench --entrypoint python mangascan-ai:latest tools/bench_mascara.py capturar /pags /out/capturas
+#    ... tools/bench_mascara.py medir /out/capturas --repeticiones 3 --salida /out/mascara.json
+# Páginas finales: bench_tomo.py --guardar-render DIR en cada modo, y luego
+#    ... tools/comparar_render.py DIR_original DIR_rapida --diferencias /out/dif
+```
+
 ---
 
 ## Requisitos
@@ -561,7 +609,7 @@ El *beam search* del OCR `48px` con OpenVINO pasa por `src/ocr_decodificacion.py
 
 **Probado y descartado:**
 - **Lote menguante.** Retirar las líneas que terminan ya lo hacía el código anterior. Retirar también los haces terminados de una línea viva ahorra menos del 1 % de las filas y cambia la forma de las multiplicaciones.
-- **Parar antes** cuando los haces vivos ya no pueden ganar: el original decide en cuanto 2 de los 5 haces terminan, y el elegido puede ser un haz sin terminar, así que parar antes cambiaría el resultado.
+- **Parar antes** cuando los haces vivos ya no pueden ganar: el original decide en cuanto 2 de los 5 haces terminan, y el elegido puede ser un haz sin terminar, así que parar antes cambiaría el resultado. (Otra cosa es parar las líneas que **ya no pueden pasar el umbral de descarte**: eso no cambia nada y está activado; ver la sección siguiente.)
 - **Preasignar la caché de claves/valores.** OpenVINO necesita la entrada contigua, así que habría que copiarla igual en cada paso. Además, ese coste está dentro del <1 % de Python.
 
 Para repetir la medición (cada corrida, con `flock` y sin trabajos en curso):
@@ -610,7 +658,51 @@ python tools/perfil_render.py capturar /out/captura -- /pags --salida /out/r.jso
 python tools/perfil_render.py medir /out/captura --reps 5
 # 3) Tomo entero: guardar las páginas y compararlas con las de otra corrida
 python tools/bench_tomo.py /pags --guardar-render /out/render_a --salida /out/a.json
-python tools/comparar_render.py /out/render_a /out/render_b
+python tools/comparar_render.py /out/render_a /out/render_b   # compara en RGB
+#### El `48px` en modo mixto: encoder y líneas sin salvación
+
+Con `MANGASCAN_OCR=ppocr_mixto` el `48px` solo relee las líneas dudosas. En un perfil de producción el encoder del `48px` era aún el 33 % de la CPU activa. Para atacarlo, `tools/bench_encoder_48px.py` graba los lotes reales que llegan al `48px` en el tomo de prueba (24 páginas: 12 en japonés y 12 en español, 34 lotes, 322 líneas) y los repite con variantes del encoder, comparando tokens, probabilidad y colores bit a bit. Medido en el NAS (contenedor desechable, 2 CPU, cola con `flock`, espera hasta < 80 °C, mejor de 2 rondas intercaladas):
+
+| Variante (34 lotes, 322 líneas) | Total | Encoder | Paso | Columnas codificadas | Líneas con texto distinto |
+|---|---|---|---|---|---|
+| Producción (`main`) | 79,9 s | 65,4 s | 13,9 s | 114 389 | — (1 lote falla y se repite en PyTorch: no contado) |
+| **Con corte de líneas sin salvación (por defecto)** | **77,0 s** | 64,1 s | **12,3 s** | 114 389 | **0** (0 prob, 0 color) y sin fallo |
+| `MANGASCAN_OCR_MARGEN=160` | 76,3 s | 61,4 s | 14,1 s | 105 539 | 0 (87 prob) |
+| `MANGASCAN_OCR_MARGEN=96` | 72,7 s | 57,6 s | 14,2 s | 97 622 | 7 |
+| Caché de formas en el encoder (`enc.CPU_RUNTIME_CACHE_CAPACITY=5000`) | 80,0 s | 65,2 s | 14,2 s | 114 389 | 0 (130 prob, 61 color) |
+| `enc.ENABLE_CPU_PINNING=YES` | 80,7 s | 66,0 s | 14,1 s | 114 389 | 0 |
+| **Encoder INT8** (`ocr48_enc_int8m`, otra tanda: base 68,9 / 57,1 s) | **39,3 s** | **26,6 s (2,15×)** | 12,1 s | 114 389 | **46 (14 %)** |
+| PyTorch (`ocr_rapido`, el retroceso) | 128,6 s | — | — | — | 0 (251 prob) |
+
+Lo que dicen los números:
+
+- **El relleno ya no es el problema.** De las 114 389 columnas que entran al encoder, 74 813 son texto (65 %): el resto es el margen exacto de 320 px de `codificar()`. Bajar el margen solo ahorra un 1,5 % (160 px) o un 7,5 % (96 px, ya con 7 líneas distintas). Ordenar o agrupar más por anchura no tiene de dónde sacar.
+- **Los ajustes de OpenVINO no ganan nada** con 2 CPU: la caché de formas y el *pinning* quedan en el ruido (como ya se vio en [INT8 y ajustes](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino)). Además, la caché cambia bits de la probabilidad.
+- **El trabajo repetido sí lo era.** En cada tomo, una línea ilegible (es_012, un garabato de 206 px) hacía que el 48px leyera en bucle. Los haces no terminaban, saltaba la salvaguarda de `decodificar()` y el lote entero se repetía en PyTorch: ~11 s en una sola página. Esa línea acaba con probabilidad 0,0 y se descarta igual.
+
+**Corte de líneas sin salvación (activado, sin pérdida).** Quien llama al `48px` descarta las líneas con probabilidad < `config.prob` (0,2). En el *beam search*, la log-probabilidad de cada haz es la de su padre más la del carácter nuevo, que es ≤ 0. Así que la del mejor haz de una línea nunca sube de un paso al siguiente, y la probabilidad final de la línea nunca supera la de su mejor haz en ningún paso. En cuanto ese mejor haz cae por debajo del umbral (con una holgura de 0,001 en log-probabilidad por el redondeo), la línea deja de decodificarse: se iba a descartar igual. `ocr_etapa.py` deja el umbral en el modelo y `ocr_decodificacion.decodificar()` corta. Las líneas que pasan el umbral salen idénticas: en los 34 lotes, 0 diferencias de texto, de probabilidad y de color. La línea en bucle se corta en el paso 3, y el lote ya no se repite en PyTorch. `MANGASCAN_OCR_CORTE=0` lo desactiva.
+
+**Encoder INT8 en las líneas dudosas (opcional, con pérdida, desactivado).** En modo mixto el `48px` solo ve las líneas dudosas, así que `MANGASCAN_OCR_MODELOS=ocr48_enc_int8m,ocr48_paso` ya es «INT8 solo para las dudosas». El encoder va 2,15 veces más rápido, pero cambia el texto de 46 de las 322 líneas (14 %, más que el ~8 % del `48px` puro): las dudosas son justo las difíciles. Hay mejoras (`PERDON` → `PERDÓN`, `PELiCULA` → `PELICULA`, `な2ですけど` → `なんですけど`, `U-USANDOLO..` → `U-USÁNDOLO…`) y empeoramientos (`ZOOLÓGICO` → `ZOOLOGICO`, `ウト…` → `ウ人…`, `濃厚テリた` → `涙厚`, `若林 ルカ` → `若林 ル`, `iVAMOS!` → `jVAMOS!`). No es neutro, así que no se activa. Para generarlo, ver [INT8 y ajustes](#acelerar-las-redes-del-ocr-en-cpu-int8-y-ajustes-de-openvino) (se calibró con las páginas 20–31 y 18–29 de los mismos tomos, distintas de las de la prueba).
+
+**Tomo completo** (`tools/bench_tomo.py`, 24 páginas, `ppocr_mixto`, traducción simulada, 2 CPU, `MANGASCAN_SOLAPAR_OCR=0`, `main` y rama intercalados el mismo día, espera hasta < 80 °C antes de cada corrida):
+
+| Corrida | s/página | CPU·s/página | OCR s/página | Burbujas iguales a `main` |
+|---|---|---|---|---|
+| `main` (1) | 11,29 | 17,36 | 4,31 | — |
+| **rama (1)** | **10,48** | **16,05** | **3,71** | **177 de 177** |
+| `main` (2) | 11,55 | 17,84 | 4,35 | — |
+| **rama (2)** | **10,72** | **16,19** | **3,75** | **177 de 177** |
+| **Media: `main` → rama** | **11,42 → 10,60 (−7 %)** | **17,60 → 16,12 (−8 %)** | **4,33 → 3,73 (−14 %)** | **354 de 354** |
+| rama + encoder INT8 (con pérdida, no activado) | 9,13 | 13,08 | 2,36 | 117 de 176 (59 distintas) |
+
+En `main` el lote de la línea en bucle falló y se repitió en PyTorch en las dos corridas; en la rama, en ninguna (`0 fallo(s) con vuelta a PyTorch`). Con el encoder INT8 el tomo iría un 20 % más rápido, pero un tercio de las burbujas cambia de texto.
+
+Para repetir (en contenedores desechables como los de arriba, con la carpeta de PNG del tomo en `/pags`):
+
+```bash
+python tools/bench_encoder_48px.py grabar /pags --salida /out/lotes.pkl          # con MANGASCAN_OCR=ppocr_mixto
+python tools/bench_encoder_48px.py repetir /out/lotes.pkl --rondas 2 \
+  --variantes "corte=0;base;margen=160;enc.CPU_RUNTIME_CACHE_CAPACITY=5000;enc=ocr48_enc_int8m" --dir-extra /ruta/ir_int8
 ```
 
 ### Imagen congelada (despliegue en NAS)
@@ -641,10 +733,12 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_RENDER_RAPIDO` | `1` | `0` vuelve al render del texto original de manga-image-translator (misma imagen, más lento). Ver [Render del texto](#render-del-texto-render_textopy). |
 | `MANGASCAN_ETAPA_RAPIDA` | `1` | `0` quita los parches de `ocr_etapa.py` (colores, agrupado en burbujas, líneas degeneradas). Mismo resultado, algo más lento. |
 | `MANGASCAN_DET_BILATERAL` | — | `reducido`: filtro bilateral del detector tras reducir la página. ~1,5 s menos por página de más de 2048 px, pero **cambia el texto de ~7 % de las burbujas**. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
+| `MANGASCAN_MASCARA_RAPIDA` | `1` | `0` vuelve al refinado de máscara original de manga-image-translator (misma máscara, más lento). Ver [Refinado de máscara](#refinado-de-máscara-mascara_rapidapy). |
 | `MANGASCAN_OCR_RAPIDO` | `1` | `0` vuelve al beam search y al agrupado originales de manga-image-translator (mismo texto, más lento). |
 | `MANGASCAN_OCR_MARGEN` | `320` | Relleno (px) a la derecha de cada línea al codificar con OpenVINO. 320 da el mismo resultado bit a bit que el lote entero; `0` vuelve al lote entero. Por debajo de 320 es más rápido, pero puede cambiar texto. Ver [Decodificación del OCR](#decodificación-del-ocr-ocr_decodificacionpy). |
 | `MANGASCAN_OCR_HACES` | `5` | Haces del *beam search* (1 = greedy). Con menos de 5 es más rápido, pero **cambia texto**. |
 | `MANGASCAN_OCR_GREEDY` | — | Umbral (p. ej. `0.9`): greedy y *beam search* solo para las líneas con menos confianza (OpenVINO). **Cambia texto**. |
+| `MANGASCAN_OCR_CORTE` | `1` | El *beam search* del `48px` en OpenVINO deja de leer las líneas que ya no pueden llegar al umbral de descarte (se descartarían igual). Mismo resultado, más rápido; `0` lo desactiva. Ver [El 48px en modo mixto](#el-48px-en-modo-mixto-encoder-y-líneas-sin-salvación). |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `auto` | Hilos de inferencia en CPU. Sin definir o `auto`: min(CPU del contenedor, núcleos físicos), leyendo la cuota de `cpus:` del cgroup (`src/recursos.py`). Un número mayor que las CPU del contenedor se baja a esas CPU con un aviso: con más hilos que CPU, el contenedor se frena a sí mismo. |
 
 ### Usar otra IA (OpenAI, Anthropic, Gemini, modelos locales)

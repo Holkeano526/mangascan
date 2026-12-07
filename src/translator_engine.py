@@ -152,6 +152,9 @@ class TraductorMangaOptimizado:
             # Parches de velocidad con resultado idéntico (colocación de textos)
             from .optimizaciones_mit import aplicar as aplicar_optimizaciones
             aplicar_optimizaciones()
+            # Refinado de máscara más rápido, misma máscara (MANGASCAN_MASCARA_RAPIDA=0 lo quita)
+            from .mascara_rapida import aplicar as aplicar_mascara_rapida
+            aplicar_mascara_rapida()
             # Lo que rodea a las redes del OCR, mismo resultado (antes de ocr_rapido)
             from .ocr_etapa import aplicar as aplicar_ocr_etapa
             aplicar_ocr_etapa()

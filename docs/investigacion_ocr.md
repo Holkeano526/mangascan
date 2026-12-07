@@ -240,6 +240,8 @@ environment:
 
 Usa el mismo modelo, carpeta e hilos que `ppocr_manga`. Si PP-OCR falla en una página, esa página la lee entera el `48px`.
 
+**Coste del `48px` en modo mixto.** En el tomo de prueba de 24 páginas (12 en japonés y 12 en español), el `48px` relee 322 líneas en 34 lotes, y su encoder es ~80 % de ese tiempo. El relleno ya está recortado al margen exacto (el 65 % de las columnas codificadas son texto), y los ajustes de OpenVINO no ganan nada con 2 CPU. Lo que sí sobraba era trabajo repetido: una línea ilegible que el `48px` leía en bucle hacía repetir su lote entero en PyTorch (~11 s por tomo), aunque luego se descartaba. Ahora el *beam search* deja de leer las líneas que ya no pueden pasar el umbral de descarte (`MANGASCAN_OCR_CORTE`, activado), con el mismo resultado. El encoder INT8 iría 2,15 veces más rápido en las dudosas, pero cambia el 14 % de sus líneas, así que no se activa. Cifras y tabla en el README, sección «El `48px` en modo mixto».
+
 ## 5. Cómo reproducirlo
 
 Modelos que espera `--modelos`, por carpeta:

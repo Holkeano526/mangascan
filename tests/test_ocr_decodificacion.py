@@ -145,3 +145,61 @@ def test_margen_mismo_texto(semilla):
     b = d.beam_search_ov(red, m, img, anchos, 5, haces=5, greedy_umbral=0, margen=4 * RedLocal.R + 16)
     assert [x[0].tolist() for x in a] == [y[0].tolist() for y in b]
     assert np.allclose([x[1] for x in a], [y[1] for y in b], rtol=1e-5)
+
+
+# ─── Corte de líneas que ya no pueden pasar el umbral de descarte ─────────
+
+class RedSinFin(RedFalsa):
+    """Como RedFalsa, pero el fin nunca es probable: los haces no terminan (como una línea
+    ilegible que el 48px lee en bucle)."""
+
+    def paso_decoder(self, tok, kcache, vcache, kmem, vmem, mask, qc, qs, kc, ks):
+        val, idx, kn, vn, h = super().paso_decoder(tok, kcache, vcache, kmem, vmem, mask, qc, qs, kc, ks)
+        if (idx == 2).any():
+            idx = np.where(idx == 2, 3, idx)
+        return val, idx, kn, vn, h
+
+
+def _con_umbral(umbral):
+    m = ModeloFalso()
+    m._mangascan_umbral = umbral
+    return m
+
+
+@pytest.mark.parametrize("semilla, n", [(11, 16), (12, 9), (13, 5)])
+def test_corte_no_cambia_las_lineas_que_pasan_el_umbral(semilla, n):
+    """Las líneas que pasan el umbral salen idénticas (bit a bit); las demás, por debajo."""
+    red = RedFalsa(semilla)
+    img, anchos = _lote(semilla, n)
+    ref = d.beam_search_ov(red, ModeloFalso(), img, anchos, 5, haces=5, greedy_umbral=0, margen=0)
+    probs = sorted(x[1] for x in ref)
+    umbral = probs[len(probs) // 2]          # la mitad de las líneas quedan por debajo
+    r = d.beam_search_ov(red, _con_umbral(umbral), img, anchos, 5, haces=5, greedy_umbral=0, margen=0)
+    for x, y in zip(ref, r):
+        if x[1] >= umbral:
+            assert torch.equal(x[0], y[0]) and x[1] == y[1]
+            for p, q in zip(x[2:], y[2:]):
+                assert torch.equal(p, q)
+        else:
+            assert y[1] < umbral
+
+
+def test_corte_evita_el_error_de_haces_sin_terminar():
+    """Sin corte, una línea que nunca termina agota la salvaguarda (y el lote se repetiría en
+    PyTorch); con corte sale enseguida por debajo del umbral."""
+    red = RedSinFin(14)
+    img, anchos = _lote(14, 4)
+    with pytest.raises(RuntimeError, match="haces sin terminar"):
+        d.beam_search_ov(red, ModeloFalso(), img, anchos, 5, haces=5, greedy_umbral=0, margen=0)
+    antes = d._estado["cortadas"]
+    r = d.beam_search_ov(red, _con_umbral(0.2), img, anchos, 5, haces=5, greedy_umbral=0, margen=0)
+    assert len(r) == 4 and all(x[1] < 0.2 for x in r)
+    assert d._estado["cortadas"] == antes + 4
+
+
+def test_corte_desactivado_con_variable(monkeypatch):
+    monkeypatch.setenv("MANGASCAN_OCR_CORTE", "0")
+    red = RedSinFin(15)
+    img, anchos = _lote(15, 3)
+    with pytest.raises(RuntimeError):
+        d.beam_search_ov(red, _con_umbral(0.2), img, anchos, 5, haces=5, greedy_umbral=0, margen=0)

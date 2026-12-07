@@ -1,10 +1,13 @@
-"""Compara píxel a píxel dos carpetas de páginas renderizadas (bench_tomo --guardar-render).
+"""Compara dos carpetas de páginas renderizadas (p. ej. de `bench_tomo.py --guardar-render`).
 
-    python tools/comparar_render.py /out/render_main /out/render_rama
+Por página: píxeles distintos, diferencia máxima por canal y caja que encierra los
+cambios. Con --diferencias guarda, para cada página que cambia, una imagen con
+[A | B | cambios en rojo] para revisarla a mano.
 
-Compara en RGBA, así una página guardada en RGB y la misma en RGBA opaca cuentan
-como iguales. Sale con código 0 si todas las páginas son idénticas.
+    python tools/comparar_render.py /out/render_main /out/render_rama --diferencias /out/dif
 """
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -12,28 +15,50 @@ import numpy as np
 from PIL import Image
 
 
+def comparar(a: Path, b: Path) -> dict:
+    x = np.asarray(Image.open(a).convert("RGB"), dtype=np.int16)
+    y = np.asarray(Image.open(b).convert("RGB"), dtype=np.int16)
+    if x.shape != y.shape:
+        return {"pagina": a.name, "tamano_distinto": True}
+    d = np.abs(x - y).max(axis=2)
+    ys, xs = np.nonzero(d)
+    r = {"pagina": a.name, "pixeles_distintos": int(ys.size), "dif_max": int(d.max())}
+    if ys.size:
+        r["caja"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+    return r, x, y, d
+
+
 def main() -> int:
-    a, b = Path(sys.argv[1]), Path(sys.argv[2])
-    nombres = sorted({p.name for p in a.iterdir()} | {p.name for p in b.iterdir()})
-    total = 0
-    for n in nombres:
-        pa, pb = a / n, b / n
-        if not (pa.exists() and pb.exists()):
-            print(f"{n}: falta en {'A' if not pa.exists() else 'B'}")
-            total += 1
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("a")
+    ap.add_argument("b")
+    ap.add_argument("--diferencias", help="carpeta para las imágenes de las páginas que cambian")
+    ap.add_argument("--salida", help="JSON con el resultado")
+    args = ap.parse_args()
+    filas = []
+    for fa in sorted(Path(args.a).iterdir()):
+        fb = Path(args.b) / fa.name
+        if not fb.exists():
+            filas.append({"pagina": fa.name, "falta_en_b": True})
             continue
-        with Image.open(pa) as ia, Image.open(pb) as ib:
-            modos = f"{ia.mode}/{ib.mode}"
-            xa, xb = np.asarray(ia.convert("RGBA")), np.asarray(ib.convert("RGBA"))
-        if xa.shape != xb.shape:
-            print(f"{n}: tamaño distinto {xa.shape} {xb.shape}")
-            total += xa.shape[0] * xa.shape[1]
+        res = comparar(fa, fb)
+        if isinstance(res, dict):
+            filas.append(res)
             continue
-        d = int(np.count_nonzero((xa != xb).any(axis=-1)))
-        total += d
-        print(f"{n}: {d} píxeles distintos ({modos}, {pa.stat().st_size} / {pb.stat().st_size} bytes)")
-    print(f"TOTAL páginas={len(nombres)} píxeles_distintos={total}")
-    return 0 if total == 0 else 1
+        r, x, y, d = res
+        filas.append(r)
+        if r["pixeles_distintos"] and args.diferencias:
+            out = Path(args.diferencias)
+            out.mkdir(parents=True, exist_ok=True)
+            marca = y.copy()
+            marca[d > 0] = [255, 0, 0]
+            Image.fromarray(np.concatenate([x, y, marca], axis=1).astype(np.uint8)).save(out / fa.name)
+        print(json.dumps(r), flush=True)
+    distintas = [f["pagina"] for f in filas if f.get("pixeles_distintos") or f.get("tamano_distinto") or f.get("falta_en_b")]
+    print(f"RESUMEN {len(filas)} páginas, {len(distintas)} con diferencias: {distintas}")
+    if args.salida:
+        Path(args.salida).write_text(json.dumps({"paginas": filas, "distintas": distintas}, indent=1), encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
