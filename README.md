@@ -599,9 +599,12 @@ Lo que dicen los números:
 |---|---|---|---|---|
 | `main` (1) | 11,29 | 17,36 | 4,31 | — |
 | **rama (1)** | **10,48** | **16,05** | **3,71** | **177 de 177** |
-| `main` (2) | XX | XX | XX | — |
-| **rama (2)** | **XX** | **XX** | **XX** | **XX** |
-| rama + encoder INT8 | XX | XX | XX | XX |
+| `main` (2) | 11,55 | 17,84 | 4,35 | — |
+| **rama (2)** | **10,72** | **16,19** | **3,75** | **177 de 177** |
+| **Media: `main` → rama** | **11,42 → 10,60 (−7 %)** | **17,60 → 16,12 (−8 %)** | **4,33 → 3,73 (−14 %)** | **354 de 354** |
+| rama + encoder INT8 (con pérdida, no activado) | 9,13 | 13,08 | 2,36 | 117 de 176 (59 distintas) |
+
+En `main` el lote de la línea en bucle falló y se repitió en PyTorch en las dos corridas; en la rama, en ninguna (`0 fallo(s) con vuelta a PyTorch`). Con el encoder INT8 el tomo iría un 20 % más rápido, pero un tercio de las burbujas cambia de texto.
 
 Para repetir (en contenedores desechables como los de arriba, con la carpeta de PNG del tomo en `/pags`):
 
