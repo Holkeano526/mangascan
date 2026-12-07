@@ -386,4 +386,6 @@ def resumen() -> str | None:
     if not _estado["activo"] or _estado["dispositivo"] is None:
         return None
     media = f"{_estado['t'] / _estado['lotes']:.2f}s/lote" if _estado["lotes"] else "sin uso"
-    return f"OCR OpenVINO {_estado['dispositivo']}: {media}, {_estado['fallos']} fallo(s) con vuelta a PyTorch"
+    from .ocr_decodificacion import _estado as dec
+    return (f"OCR OpenVINO {_estado['dispositivo']}: {media}, {_estado['fallos']} fallo(s) con vuelta a PyTorch, "
+            f"{dec['cortadas']} línea(s) sin salvación cortadas")
