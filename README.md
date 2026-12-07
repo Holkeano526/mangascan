@@ -86,13 +86,14 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_openvino.py` | OCR `48px` con OpenVINO (encoder y paso del decodificador; el beam search sigue en Python), con vuelta a PyTorch. |
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
+| `src/render_texto.py` | Escribe el texto traducido en la página (renderer `manga2eng_pillow` de MIT) ~3× más rápido con la **misma imagen píxel a píxel**: fuentes y medidas en caché, sin copias de la página entera. Ver [Render del texto](#render-del-texto-render_textopy). |
 | `src/mascara_rapida.py` | Refinado de la máscara de texto (`complete_mask`) ~2,8× más rápido con la **misma máscara bit a bit**. Ver [Refinado de máscara](#refinado-de-máscara-mascara_rapidapy). |
 | `src/ocr_etapa.py` | Lo que rodea a las redes en la etapa de detección + OCR, con **resultado idéntico**: colores en numpy, agrupado en burbujas con prefiltro, entrada del detector sin copias. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/inpaint_rapido.py` | Inpainting por bloques (opcional, `MANGASCAN_INPAINT_BLOQUES=1`): los globos de fondo liso se rellenan de su color y el modelo solo corre donde hace falta, en recortes de 256/512 px. Ver [Inpainting por bloques](#inpainting-por-bloques-inpaint_rapidopy). |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`); medir el refinado de máscara (`bench_mascara.py`), un tomo entero (`bench_tomo.py`) y comparar páginas renderizadas (`comparar_render.py`); comparar el inpainting de página entera con el de bloques (`bench_inpaint.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`); medir el refinado de máscara (`bench_mascara.py`), un tomo entero (`bench_tomo.py`) y comparar páginas renderizadas (`comparar_render.py`); comparar el inpainting de página entera con el de bloques (`bench_inpaint.py`); perfilar el render del texto (`perfil_render.py`). |
 
 ---
 
@@ -116,6 +117,7 @@ Las páginas con mucho texto tardan más, porque el OCR corre en CPU. El OCR con
 | Detector en iGPU | 0 de 220 cajas de texto perdidas, sin falsos positivos |
 | Inpainting en iGPU | diferencia media 0,004/255 por píxel |
 | Parches de `optimizaciones_mit.py` | páginas idénticas píxel a píxel |
+| Render del texto (`render_texto.py`) | las 22 páginas con texto del tomo de prueba idénticas píxel a píxel (medido en el NAS) |
 | Refinado de máscara (`mascara_rapida.py`) | misma máscara bit a bit y páginas finales idénticas píxel a píxel en las 22 páginas con texto del tomo de prueba (medido en el NAS) |
 | OCR con OpenVINO en CPU | mismo texto y color en todas las líneas: 313 en el NAS y 467 en un PC |
 | Etapa de OCR (`ocr_etapa.py`) | 407 líneas y 128 burbujas de 16 páginas con las mismas cajas, texto, probabilidad y colores (medido en el NAS) |
@@ -650,6 +652,47 @@ Para repetir la medición (cada corrida, con `flock` y sin trabajos en curso):
 docker run --rm --name bench-dec --cpus 2 --memory 4g --cpu-shares 512 --user 1000:100   -e HOME=/tmp -e OMP_NUM_THREADS=2 -e MANGASCAN_OCR_HILOS=2   -v /datos/appdata/mangascan/config:/config -v /datos/src/mangascan:/src:ro -v /ruta/del/pdf:/pdf:ro   --entrypoint python mangascan-ai:latest /src/tools/bench_decodificacion.py /pdf/tomo.pdf --paginas 3-12   --variantes ov,ov-nuevo,ov-nuevo:m160,ov-nuevo:h3 --repeticiones 2 --perfil ov-nuevo
 ```
 
+### Render del texto (`render_texto.py`)
+
+El último paso de cada página escribe la traducción en los globos con el renderer `manga2eng_pillow` de manga-image-translator. `src/render_texto.py` lo sustituye por una copia que da **la misma imagen, píxel a píxel**, con estos cambios:
+
+- **Fuentes en caché por tamaño.** El original abría la fuente (un `.ttc` CJK de 37 MB) una o dos veces por globo y medía cada palabra con la caché de glifos de FreeType vacía.
+- **Medidas en caché** (`getbbox`, `getlength`) por fuente y texto: partir el texto en líneas mide cada palabra varias veces.
+- **Borde blanco más barato.** La máscara se calcula con `any` en vez de sumar los 4 canales, y se dilata solo el recuadro del texto (la capa lleva un margen vacío de 4 veces el tamaño de letra por lado).
+- **Sin copias de la página entera.** El original pasaba la página de numpy a PIL y vuelta cuatro veces. Ahora cada capa de texto se pega sobre el recorte que ocupa (la mezcla alfa de Pillow es píxel a píxel).
+- **Guardado** (`translator_engine.imagen_resultado`): `dump_image` convertía la página a RGBA con el alfa a 255 en todos los píxeles. Ahora se guarda en RGB, con los mismos valores RGB. El PNG pesa un 6 % menos y el PDF sale igual, porque ya convertía cada página a RGB. Con alfa real se usa `dump_image` como antes.
+
+`MANGASCAN_RENDER_RAPIDO=0` vuelve al renderer original (el guardado en RGB se queda).
+
+**Medido en el NAS** (contenedor con 2 CPU, mismas páginas). Para el render aislado se usaron las entradas reales del renderer en el tomo de prueba (22 páginas con texto, 177 globos), y el mejor de 5 repeticiones:
+
+| Paso, s/página | Original | Nuevo |
+|---|---|---|
+| Escribir el texto (`render_textblock_list_eng`) | 0,521 | **0,164** (0,256 con la caché vacía) |
+| Componer y guardar el PNG | 0,278 | **0,217** |
+| Píxeles distintos | — | **0** |
+
+Tomo de prueba entero (24 páginas, `tools/bench_tomo.py`, traducción simulada, `MANGASCAN_OCR=ppocr_mixto`, OCR en serie), corridas intercaladas y con la CPU por debajo de 80 °C antes de cada una:
+
+| Corrida | s/página | CPU·s/página | Etapa render (inpainting + texto + guardado), s | Píxeles distintos (22 páginas con texto) |
+|---|---|---|---|---|
+| main (1.ª / 2.ª) | 11,16 / 11,00 | 17,06 / 17,01 | 79,0 / 77,5 | — |
+| esta rama (1.ª / 2.ª) | 10,66 / 11,22 | 16,68 / 17,50 | 68,5 / 71,6 | **0 / 0** |
+
+La etapa de render baja de ~3,3 a ~2,9 s/página (−0,4 s, −12 %) en todas las corridas, también en otras dos parejas medidas con una caché de 64 fuentes (79-81 s → 70,6 s). El total por página varía ±0,3 s entre corridas por la detección, que este cambio no toca, así que esa diferencia queda dentro del ruido. El texto leído coincide en las 177 burbujas.
+
+**Memoria.** La caché guarda hasta 128 tamaños de fuente (en el tomo salen 78). El RSS del proceso sube ~330 MB, pero casi todo es memoria de archivo: FreeType mapea el mismo `.ttc` en cada tamaño, y esas páginas se comparten en la caché del sistema (como mucho, los 37 MB del archivo). La memoria propia sube ~25 MB. El pico de memoria del cgroup sube ~0,1 GB (5,47 GB frente a 5,36-5,40 GB en main).
+
+Para repetirlo (en un contenedor desechable con la imagen; ver `tools/perfil_render.py`):
+
+```bash
+# 1) Guardar las entradas reales del renderer durante un tomo (argumentos de bench_tomo tras --)
+python tools/perfil_render.py capturar /out/captura -- /pags --salida /out/r.json
+# 2) Original contra nuevo: tiempos, desglose y píxeles distintos
+python tools/perfil_render.py medir /out/captura --reps 5
+# 3) Tomo entero: guardar las páginas y compararlas con las de otra corrida
+python tools/bench_tomo.py /pags --guardar-render /out/render_a --salida /out/a.json
+python tools/comparar_render.py /out/render_a /out/render_b   # compara en RGB
 #### El `48px` en modo mixto: encoder y líneas sin salvación
 
 Con `MANGASCAN_OCR=ppocr_mixto` el `48px` solo relee las líneas dudosas. En un perfil de producción el encoder del `48px` era aún el 33 % de la CPU activa. Para atacarlo, `tools/bench_encoder_48px.py` graba los lotes reales que llegan al `48px` en el tomo de prueba (24 páginas: 12 en japonés y 12 en español, 34 lotes, 322 líneas) y los repite con variantes del encoder, comparando tokens, probabilidad y colores bit a bit. Medido en el NAS (contenedor desechable, 2 CPU, cola con `flock`, espera hasta < 80 °C, mejor de 2 rondas intercaladas):
@@ -723,6 +766,7 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
+| `MANGASCAN_RENDER_RAPIDO` | `1` | `0` vuelve al render del texto original de manga-image-translator (misma imagen, más lento). Ver [Render del texto](#render-del-texto-render_textopy). |
 | `MANGASCAN_ETAPA_RAPIDA` | `1` | `0` quita los parches de `ocr_etapa.py` (colores, agrupado en burbujas, líneas degeneradas). Mismo resultado, algo más lento. |
 | `MANGASCAN_DET_BILATERAL` | — | `reducido`: filtro bilateral del detector tras reducir la página. ~1,5 s menos por página de más de 2048 px, pero **cambia el texto de ~7 % de las burbujas**. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `MANGASCAN_MASCARA_RAPIDA` | `1` | `0` vuelve al refinado de máscara original de manga-image-translator (misma máscara, más lento). Ver [Refinado de máscara](#refinado-de-máscara-mascara_rapidapy). |

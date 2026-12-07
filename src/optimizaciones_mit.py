@@ -10,6 +10,9 @@ Perfilado en el NAS (i5-1135G7), por página:
   Python puro, con ~900 000 comprobaciones de colisión una a una. Vectorizado
   con numpy: misma búsqueda en espiral, mismo orden, mismo punto elegido.
 
+- render_textblock_list_eng (escribir el texto traducido): fuentes y medidas en
+  caché y sin copias de la página entera; ver render_texto.py.
+
 (La detección de viñetas y la compresión PNG se ajustan en translator_engine.py
 y pdf_extractor.py; ver allí.)
 """
@@ -103,3 +106,6 @@ def aplicar() -> None:
         logger.info("Optimizaciones MIT: colocación de textos vectorizada")
     except Exception as e:
         logger.warning(f"Optimizaciones MIT no aplicadas ({e}); se usa el código original")
+    # Render del texto (fuentes y medidas en caché, sin copias de página): ver render_texto.py
+    from .render_texto import aplicar as aplicar_render_texto
+    aplicar_render_texto()

@@ -62,6 +62,24 @@ def modelo_ocr(valor: str | None = None) -> str:
     return valor
 
 
+def imagen_resultado(entrada: Image.Image, renderizada, alfa, dump_image) -> Image.Image:
+    """Página final a guardar, con los mismos píxeles que dump_image de MIT.
+
+    Sin canal alfa en la entrada, dump_image convierte la página original a RGBA,
+    la copia y pega encima la renderizada entera: el resultado es la renderizada con
+    alfa 255 en todos los píxeles. Aquí se devuelve directamente en RGB (mismos
+    valores RGB, sin el alfa opaco): ahorra tres copias de la página y el PNG se
+    codifica con 3 canales en vez de 4. El PDF convierte cada página a RGB, así que
+    sale igual. Con alfa real o tamaños distintos se usa dump_image tal cual.
+    """
+    import numpy as np
+    if (alfa is None and isinstance(renderizada, np.ndarray) and renderizada.dtype == np.uint8
+            and renderizada.ndim == 3 and renderizada.shape[2] == 3
+            and entrada.size == (renderizada.shape[1], renderizada.shape[0])):
+        return Image.fromarray(renderizada)
+    return dump_image(entrada, renderizada, alfa)
+
+
 def parsear_traduccion(contenido: str, ids_originales: set[str]) -> dict[str, str]:
     """Limpia y valida la respuesta del modelo. Función pura (testeable).
 
@@ -314,7 +332,7 @@ class TraductorMangaOptimizado:
             ctx.img_inpainted = await translator._run_inpainting(cfg_full, ctx)
         ctx.img_rendered = await translator._run_text_rendering(cfg_full, ctx)
 
-        result_img = dump_image(ctx.input, ctx.img_rendered, ctx.img_alpha)
+        result_img = imagen_resultado(ctx.input, ctx.img_rendered, ctx.img_alpha, dump_image)
 
         render_dir = img_path.parent.parent / "render"
         render_dir.mkdir(parents=True, exist_ok=True)
