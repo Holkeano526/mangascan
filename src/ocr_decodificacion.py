@@ -18,7 +18,16 @@ poco, y lo grande (menos haces) cambia texto. Este módulo:
    entre haces (se deja en torch para que los empates se resuelvan igual). Texto,
    probabilidad y colores idénticos bit a bit.
 
-2. Opciones con pérdida, DESACTIVADAS por defecto (medidas en el README):
+2. Corte de líneas sin salvación (activado; MANGASCAN_OCR_CORTE=0 lo quita): quien llama
+   descarta las líneas con probabilidad < config.prob (0,2), y la probabilidad del mejor haz
+   nunca sube de un paso al siguiente. En cuanto una línea queda por debajo, deja de
+   decodificarse: se descartaría igual. Las líneas que pasan el umbral no cambian (en las
+   322 líneas del tomo de prueba, ni un bit de probabilidad ni de color; en teoría, como
+   cuando termina cualquier línea, el lote pierde filas antes y OpenVINO podría redondear
+   distinto el último bit). Sobre todo evita el caso de una línea ilegible que el 48px lee en bucle: agotaba la
+   salvaguarda de abajo y el lote entero se repetía en PyTorch (~11 s por tomo en el NAS).
+
+3. Opciones con pérdida, DESACTIVADAS por defecto (medidas en el README):
    MANGASCAN_OCR_HACES=N      haces del beam search (5 por defecto; 1 = greedy). Vale
                               también para PyTorch.
    MANGASCAN_OCR_GREEDY=U     greedy para todo el lote y beam search de 5 haces solo para
@@ -38,6 +47,32 @@ BEAMS_K = 5   # haces del modelo original (y top-k que devuelve el IR del paso)
 E = 320       # dimensión del decodificador
 N_CAPAS = 5
 _avisado = False
+_estado = {"cortadas": 0}   # líneas que dejaron de decodificarse por no poder pasar el umbral
+
+
+def corte_env() -> bool:
+    """MANGASCAN_OCR_CORTE=0 desactiva el corte de líneas sin salvación (ver decodificar())."""
+    return os.environ.get("MANGASCAN_OCR_CORTE", "1").strip().lower() not in ("0", "no", "off")
+
+
+# Holgura del corte, en log-probabilidad: la cuenta del beam search va en float32 y la
+# probabilidad final se calcula con exp(); con esto el corte nunca toca una línea que
+# acabaría justo en el umbral por redondeo.
+HOLGURA_CORTE = 1e-3
+
+
+def log_corte(umbral) -> float | None:
+    """Log-probabilidad por debajo de la cual una línea ya no puede llegar a `umbral`.
+
+    En el beam search la log-probabilidad de cada haz es la de su padre más la del
+    carácter nuevo (<= 0; 0 si el haz ya terminó), y en float32 sumar algo <= 0 nunca
+    sube el resultado. Así que la del MEJOR haz de una línea no sube nunca de un paso al
+    siguiente, y la probabilidad final de la línea (la del mejor haz terminado o la del
+    primero si se agota la longitud) es <= que la del mejor haz de cualquier paso.
+    """
+    if not umbral or umbral <= 0 or not corte_env():
+        return None
+    return float(np.log(umbral)) - HOLGURA_CORTE
 
 
 def haces_env() -> int:
@@ -181,12 +216,17 @@ def codificar(red, model, img, img_widths, margen=None):
 
 
 def decodificar(red, model, kmem, vmem, mask, limite, beams_k=BEAMS_K, start_tok=1, end_tok=2,
-                max_finished_hypos=2, max_seq_length=255):
+                max_finished_hypos=2, max_seq_length=255, umbral=None):
     """Beam search sobre la memoria ya codificada. Devuelve, por línea,
     (tokens con el de inicio [np.int64], prob [float], salidas del decodificador [T, E]).
 
     Reproduce ocr_openvino.beam_search paso a paso: las mismas entradas a OpenVINO y el
     mismo top-k (torch) entre haces, así que el resultado es idéntico bit a bit.
+
+    umbral: probabilidad por debajo de la cual quien llama descarta la línea (config.prob,
+    0,2). Si se da, una línea deja de decodificarse en cuanto su mejor haz ya está por
+    debajo (ver log_corte()): su probabilidad final nunca podría superarlo, así que se
+    descartaría igual. Se devuelve con lo leído hasta ahí y esa probabilidad (< umbral).
     """
     import torch
 
@@ -215,6 +255,7 @@ def decodificar(red, model, kmem, vmem, mask, limite, beams_k=BEAMS_K, start_tok
     linea = np.arange(N)            # línea original de cada línea viva
     resultado = {}
     vivas = N
+    corte = log_corte(umbral)
 
     for step in range(1, max_seq_length):
         if step > limite:
@@ -245,7 +286,17 @@ def decodificar(red, model, kmem, vmem, mask, limite, beams_k=BEAMS_K, start_tok
         # la del haz j). Se reproduce igual para no cambiar resultados.
 
         terminados = (nuevo == end_tok).reshape(vivas, k).sum(axis=1) >= max_fin
-        if not terminados.any():
+        salen = terminados
+        if corte is not None:
+            # Líneas sin salvación: su mejor haz ya está por debajo del umbral de descarte
+            perdidas = (top_v.max(axis=1) < corte) & ~terminados
+            if perdidas.any():
+                salen = terminados | perdidas
+                for i in np.flatnonzero(perdidas):
+                    r = i * k              # top-k ordenado: el primer haz es el mejor
+                    resultado[int(linea[i])] = (toks[r, :step + 2].copy(), float(np.exp(top_v[i, 0])), salidas[r])
+                _estado["cortadas"] += int(perdidas.sum())
+        if not salen.any():
             continue
         hechas = np.flatnonzero(terminados)
         for i in hechas:
@@ -254,7 +305,7 @@ def decodificar(red, model, kmem, vmem, mask, limite, beams_k=BEAMS_K, start_tok
             r = i * k + best
             resultado[int(linea[i])] = (toks[r, :step + 2].copy(), torch.exp(torch.from_numpy(lp[best:best + 1]))[0].item(),
                                         salidas[r])
-        quedan = np.flatnonzero(~terminados)
+        quedan = np.flatnonzero(~salen)
         if quedan.size == 0:
             break
         filas = (quedan[:, None] * k + np.arange(k)).reshape(-1)
@@ -309,6 +360,8 @@ def beam_search_ov(red, model, img, img_widths, beams_k=BEAMS_K, start_tok=1, en
     limite = max(validas) + 8
     args = dict(start_tok=start_tok, end_tok=end_tok, max_finished_hypos=max_finished_hypos, max_seq_length=max_seq_length)
 
+    # Umbral de descarte de quien llama (ocr_etapa lo deja en el modelo): ver decodificar()
+    args["umbral"] = getattr(model, "_mangascan_umbral", None)
     if greedy_umbral:
         hip = decodificar(red, model, kmem, vmem, mask, limite, beams_k=1, **args)
         dudosas = [i for i, h in enumerate(hip) if h[1] < greedy_umbral]

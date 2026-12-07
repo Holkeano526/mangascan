@@ -101,11 +101,14 @@ async def _infer_rapido(self, image, textlines, config, verbose: bool = False, i
     Mismo orden de líneas, mismos lotes y mismo relleno que el original (el
     relleno y el tamaño de lote cambian el texto: ver ocr_rapido.py).
     """
+    threshold = 0.2 if config.prob is None else config.prob
+    # El beam search de OpenVINO deja de leer las líneas que ya no pueden llegar a este
+    # umbral (se descartan abajo de todas formas): ver ocr_decodificacion.decodificar()
+    self.model._mangascan_umbral = threshold
     if verbose:  # guarda imágenes de depuración: se deja al original
         return await _infer_original(self, image, textlines, config, verbose, ignore_bubble)
     text_height = 48
     max_chunk_size = 16
-    threshold = 0.2 if config.prob is None else config.prob
 
     quadrilaterals = list(self._generate_text_direction(textlines))
     region_imgs = [q.get_transformed_region(image, d, text_height) for q, d in quadrilaterals]
