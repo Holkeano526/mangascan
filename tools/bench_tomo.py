@@ -88,6 +88,17 @@ def main() -> int:
     T._leer = _cronometrar("ocr", T._leer)
     T.renderizar_pagina = _cronometrar("render", T.renderizar_pagina)
 
+    if args.guardar_render:  # copia cada página al terminarla (el orquestador borra la carpeta)
+        destino = Path(args.guardar_render)
+        destino.mkdir(parents=True, exist_ok=True)
+        renderizar = T.renderizar_pagina
+
+        async def renderizar_y_guardar(self, img_path, *a, **k):
+            r = await renderizar(self, img_path, *a, **k)
+            shutil.copy(r, destino / Path(r).name)
+            return r
+        T.renderizar_pagina = renderizar_y_guardar
+
     traducir_original = T.traducir_pagina
 
     async def traducir_pagina(self, img_path, bubbles):
@@ -120,11 +131,6 @@ def main() -> int:
         ))
     finally:
         total = time.perf_counter() - t0
-        if args.guardar_render:
-            destino = Path(args.guardar_render)
-            destino.mkdir(parents=True, exist_ok=True)
-            for f in trabajo.rglob("render/*"):
-                shutil.copy(f, destino / f.name)
         shutil.rmtree(trabajo, ignore_errors=True)
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
 
