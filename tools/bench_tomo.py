@@ -75,7 +75,7 @@ def main() -> int:
     ap.add_argument("--lat-max", type=float, default=15.0)
     ap.add_argument("--fast", action="store_true", help="modo rápido (sin inpainting)")
     ap.add_argument("--etiqueta", default="", help="nombre de la configuración, se guarda en el JSON")
-    ap.add_argument("--guardar-render", help="carpeta donde copiar las páginas renderizadas (para compararlas)")
+    ap.add_argument("--guardar-render", help="carpeta donde copiar las páginas renderizadas (para comparar imágenes)")
     args = ap.parse_args()
 
     sys.path.insert(0, args.src)
@@ -127,6 +127,17 @@ def main() -> int:
     except ImportError:
         pass
 
+    if args.guardar_render:  # copia cada página al terminarla (el orquestador borra la carpeta)
+        destino = Path(args.guardar_render)
+        destino.mkdir(parents=True, exist_ok=True)
+        renderizar = T.renderizar_pagina
+
+        async def renderizar_y_guardar(self, img_path, *a, **k):
+            r = await renderizar(self, img_path, *a, **k)
+            shutil.copy(r, destino / Path(r).name)
+            return r
+        T.renderizar_pagina = renderizar_y_guardar
+
     traducir_original = T.traducir_pagina
 
     async def traducir_pagina(self, img_path, bubbles):
@@ -159,12 +170,6 @@ def main() -> int:
         ))
     finally:
         total = time.perf_counter() - t0
-        if args.guardar_render:
-            dest = Path(args.guardar_render)
-            dest.mkdir(parents=True, exist_ok=True)
-            # El orquestador borra las páginas al armar el PDF: se guarda el PDF
-            for f in [*trabajo.rglob("*_es.*"), *trabajo.glob("*.pdf")]:
-                shutil.copy2(f, dest / f.name)
         shutil.rmtree(trabajo, ignore_errors=True)
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
 
