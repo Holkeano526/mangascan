@@ -90,9 +90,10 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/mascara_rapida.py` | Refinado de la máscara de texto (`complete_mask`) ~2,8× más rápido con la **misma máscara bit a bit**. Ver [Refinado de máscara](#refinado-de-máscara-mascara_rapidapy). |
 | `src/ocr_etapa.py` | Lo que rodea a las redes en la etapa de detección + OCR, con **resultado idéntico**: colores en numpy, agrupado en burbujas con prefiltro, entrada del detector sin copias. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
+| `src/inpaint_rapido.py` | Inpainting por bloques (opcional, `MANGASCAN_INPAINT_BLOQUES=1`): los globos de fondo liso se rellenan de su color y el modelo solo corre donde hace falta, en recortes de 256/512 px. Ver [Inpainting por bloques](#inpainting-por-bloques-inpaint_rapidopy). |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
 | `src/rescue.py` | Rehace el PDF final si un trabajo terminó las páginas pero falló al ensamblar. |
-| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`); medir el refinado de máscara (`bench_mascara.py`), un tomo entero (`bench_tomo.py`), comparar páginas renderizadas (`comparar_render.py`) y perfilar el render del texto (`perfil_render.py`). |
+| `tools/` | Regenerar los modelos de OpenVINO (`convertir_modelos_openvino.py`, `cuantizar_detector_int8.py`, `convertir_ocr_openvino.py`, `cuantizar_ocr_openvino.py`) y evaluar la cascada; comparar los modelos de OCR (`bench_ocr.py`) y el OCR en OpenVINO con PyTorch (`verificar_ocr_openvino.py`); perfilar la etapa de OCR completa (`perfil_etapa_ocr.py`); repetir con variantes los lotes reales que llegan al encoder del `48px` (`bench_encoder_48px.py`); medir el refinado de máscara (`bench_mascara.py`), un tomo entero (`bench_tomo.py`) y comparar páginas renderizadas (`comparar_render.py`); comparar el inpainting de página entera con el de bloques (`bench_inpaint.py`); perfilar el render del texto (`perfil_render.py`). |
 
 ---
 
@@ -362,6 +363,39 @@ docker run --rm --name bench-etapa --memory 4g --cpus 2 --cpu-shares 512 --user 
 ```
 
 `--comparar a.pkl b.pkl` compara dos firmas (por ejemplo, con `MANGASCAN_ETAPA_RAPIDA=0` y sin ella).
+
+### Inpainting por bloques (`inpaint_rapido.py`)
+
+Antes, el inpainting pasaba siempre la página entera por el modelo (AOT en la iGPU, reducida a 1024 px), aunque casi todo el texto esté en globos blancos. Con `MANGASCAN_INPAINT_BLOQUES=1`, cada bloque de texto se mira por separado:
+
+1. **Anillo**: los píxeles de fondo justo alrededor de la máscara del bloque (radio 0,1 % de la diagonal: 2 px en 1280×1854, 4 px en 2059×2880). Su mediana es el color del fondo. Un píxel es "distinto" si se aleja más de `MANGASCAN_INPAINT_TOL` en algún canal.
+2. **Bordes y líneas**: lo distinto que sigue conectado con algo distinto lejos del bloque (el contorno del globo, una línea del dibujo) se **conserva**: no se pinta aunque la máscara lo pise. Si se mete dentro del texto, el bloque va al modelo.
+3. **Liso** si lo demás distinto del anillo es casi nada (≤ 0,4 %), el fondo es uniforme (desviación ≤ 5) y los bordes ocupan ≤ 25 % del anillo. Entonces la máscara se rellena con el color del fondo.
+4. **El resto va al modelo**: los bloques no lisos y la máscara que no cae en ningún bloque. Se agrupan en recortes de lado fijo 256 o 512 px (escala del modelo). Cada forma nueva compila ~2 s en la iGPU, y después el coste va por área. Si los recortes suman más del 80 % de la página, o algo no cabe en 512 px, se pasa la página entera como antes.
+
+Casos que van al modelo: tramas, degradados, texto sobre dibujo, restos de texto que la máscara no cubre y líneas que cruzan el texto. El texto blanco sobre negro y los globos de color plano se rellenan de su color. Si algo falla, se vuelve al inpainting de siempre.
+
+Medido en el NAS (24 páginas: 12 en japonés 2059×2880 y 12 en español 1280×1854), `bench_tomo.py` con 2 CPU, `ppocr_mixto`, sin solapar el OCR. Media de 3 corridas de cada uno, intercaladas:
+
+| | `main` | Bloques | Cambio |
+|---|---|---|---|
+| s/página | 10,72 | **9,77** | −8,9 % |
+| CPU·s/página | 16,72 | **15,75** | −5,8 % |
+| Inpainting s/página (pared) | 1,47 | **0,58** | −60 % |
+| Inpainting en la iGPU s/página | 1,37 | **0,49** | −64 % |
+| Bloques rellenados sin modelo | — | 78 de 168 (46 %) | |
+| Páginas sin ninguna llamada al modelo | — | 5 de 22 con texto | |
+| Burbujas con texto distinto | — | 0 | |
+
+**Calidad**: de 24 páginas, 16 cambian algo respecto a `main` (diferencia > 24/255): como mucho el 0,25 % de los píxeles de una página. Revisadas a mano: donde se rellena de color, el resultado es igual o mejor que el modelo (no emborrona el contorno del globo ni deja manchas en fondos de color). En los recortes del modelo, el resultado es equivalente al de la página entera: algunas zonas quedan más limpias y alguna mancha queda un poco más larga. Por eso de momento va **desactivado por defecto**.
+
+Para repetir la comparación:
+
+```bash
+MANGASCAN_INPAINT_BLOQUES=1 python tools/bench_inpaint.py /pags --salida /out/inpaint --repeticiones 3
+```
+
+Guarda tiempos por página y, por cada bloque que cambia, una tira "original | página entera | por bloques".
 
 ### Refinado de máscara (`mascara_rapida.py`)
 
@@ -727,6 +761,8 @@ La rama `main` de manga-image-translator exige hoy Python 3.12. Por eso `Dockerf
 | `MANGASCAN_OCR` | `48px` | Modelo de OCR: `48px`, `48px_ctc`, `32px`, `mocr`, `ppocr_manga` o `ppocr_mixto`. Ver [Modelos de OCR](#modelos-de-ocr). |
 | `MANGASCAN_PPOCR_DIR` | `/config/models/ppocr` | Carpeta del modelo de `MANGASCAN_OCR=ppocr_manga` / `ppocr_mixto` (se descarga solo). |
 | `MANGASCAN_OCR_MIXTO_UMBRAL` | `0.9` | Con `ppocr_mixto`: probabilidad mínima por carácter para quedarse con la lectura de PP-OCR; por debajo, la línea la relee el `48px`. Más alto = más líneas al `48px` (más lento, más parecido al `48px`). |
+| `MANGASCAN_INPAINT_BLOQUES` | `0` | `1`: inpainting por bloques (globos lisos rellenados de color, modelo solo donde hace falta). Ver [Inpainting por bloques](#inpainting-por-bloques-inpaint_rapidopy). |
+| `MANGASCAN_INPAINT_TOL`, `_FUERA`, `_STD`, `_ESTRUCTURA`, `_RECORTES` | `16`, `0.004`, `5`, `0.25`, `0.8` | Umbrales del inpainting por bloques: tolerancia de color (0-255); fracción máxima del anillo distinta del fondo; desviación máxima del fondo; fracción máxima del anillo ocupada por bordes; área máxima de los recortes respecto a la página (por encima, página entera). |
 | `MANGASCAN_ADELANTO` | `3` | Páginas detectadas por delante del render (traducciones simultáneas). |
 | `MANGASCAN_SOLAPAR_OCR` | `auto` | Correr el OCR en un hilo mientras la iGPU detecta y borra otras páginas. `auto` = solo si el detector va en la iGPU **y** el contenedor tiene 6 CPU o más (con menos, en serie es igual de rápido y gasta menos CPU; ver [Recursos en el NAS](#recursos-en-el-nas-velocidad-frente-a-impacto)); `1` siempre; `0` nunca. |
 | `MANGASCAN_OCR_HILOS` | — | Hilos de PyTorch para el OCR. Sin definir: los de `OMP_NUM_THREADS`, o uno menos si el OCR se solapa con la iGPU. |
@@ -858,7 +894,8 @@ Cubren la lógica pura, sin modelos de ML:
 - la resolución nativa,
 - la equivalencia exacta de la colocación de textos vectorizada,
 - que los módulos importan,
-- la elección de dispositivo del OCR y su vuelta a PyTorch.
+- la elección de dispositivo del OCR y su vuelta a PyTorch,
+- la heurística del inpainting por bloques (`tests/test_inpaint_rapido.py`): globos blancos, de color y negros; ruido JPEG; tramas; degradados; bordes del globo; líneas que cruzan el texto; y los recortes. Funciona con y sin OpenCV.
 
 `tests/test_ocr_rapido.py` comprueba que el beam search y el agrupado del OCR rápido dan exactamente lo mismo que el original (con pesos aleatorios, sin el checkpoint). Necesita torch y manga-image-translator, así que solo corre dentro de la imagen Docker o con el código de manga-image-translator en el `PYTHONPATH`; si faltan, se salta. `tests/test_ocr_etapa.py` hace lo mismo con los parches de `ocr_etapa.py` (red falsa, sin checkpoint).
 

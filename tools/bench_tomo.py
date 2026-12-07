@@ -46,6 +46,24 @@ def _cgroup(nombre: str) -> str | None:
         return None
 
 
+def _igpu_inpainting() -> float | None:
+    """Segundos que el modelo de inpainting pasó en la iGPU (suma de llamadas)."""
+    try:
+        from src.aceleracion import _estado
+        return round(_estado["t_inp"], 1) if _estado["inp_gpu"] else None
+    except ImportError:
+        return None
+
+
+def _inpaint_bloques() -> dict | None:
+    try:
+        from src.inpaint_rapido import estadisticas
+    except ImportError:
+        return None
+    e = estadisticas()
+    return e if e["paginas"] else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paginas", help="carpeta con las imágenes del tomo")
@@ -73,7 +91,7 @@ def main() -> int:
     from src.translator_engine import TraductorMangaOptimizado as T
 
     textos: dict[str, list[str]] = {}
-    etapas = {"deteccion": 0.0, "ocr": 0.0, "render": 0.0}
+    etapas = {"deteccion": 0.0, "ocr": 0.0, "render": 0.0, "inpainting": 0.0}
 
     def _cronometrar(nombre, f):
         async def envuelta(self, img_path, *a, **k):
@@ -87,6 +105,27 @@ def main() -> int:
     T.detectar_lineas = _cronometrar("deteccion", T.detectar_lineas)
     T._leer = _cronometrar("ocr", T._leer)
     T.renderizar_pagina = _cronometrar("render", T.renderizar_pagina)
+
+    # Inpainting (parte del render): el de manga-image-translator y el por bloques
+    def _cronometrar_inp(f):
+        async def envuelta(*a, **k):
+            t = time.perf_counter()
+            try:
+                return await f(*a, **k)
+            finally:
+                etapas["inpainting"] += time.perf_counter() - t
+        return envuelta
+
+    try:
+        from manga_translator import MangaTranslator
+        MangaTranslator._run_inpainting = _cronometrar_inp(MangaTranslator._run_inpainting)
+    except ImportError:
+        pass
+    try:
+        from src import inpaint_rapido
+        inpaint_rapido._inpaint = _cronometrar_inp(inpaint_rapido._inpaint)
+    except ImportError:
+        pass
 
     if args.guardar_render:  # copia cada página al terminarla (el orquestador borra la carpeta)
         destino = Path(args.guardar_render)
@@ -155,6 +194,8 @@ def main() -> int:
         "entorno": {k: os.environ[k] for k in sorted(os.environ) if k.startswith(("MANGASCAN_", "OMP_", "MKL_"))},
         "cpu_max_cgroup": _cgroup("cpu.max"),
         "burbujas": sum(len(v) for v in textos.values()),
+        "igpu_inpainting_s": _igpu_inpainting(),
+        "inpaint_bloques": _inpaint_bloques(),
         "textos": textos,
     }
 

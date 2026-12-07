@@ -324,7 +324,12 @@ class TraductorMangaOptimizado:
 
         if ctx.mask is None:
             ctx.mask = await translator._run_mask_refinement(cfg_full, ctx)
-        ctx.img_inpainted = await translator._run_inpainting(cfg_full, ctx)
+        from . import inpaint_rapido
+        if inpaint_rapido.activo() and not fast_mode and str(cfg_full.inpainter.inpainter).endswith("default"):
+            # Globos lisos rellenados de color; el modelo solo donde hace falta
+            ctx.img_inpainted = await inpaint_rapido.inpaint(translator, cfg_full, ctx)
+        else:
+            ctx.img_inpainted = await translator._run_inpainting(cfg_full, ctx)
         ctx.img_rendered = await translator._run_text_rendering(cfg_full, ctx)
 
         result_img = imagen_resultado(ctx.input, ctx.img_rendered, ctx.img_alpha, dump_image)
