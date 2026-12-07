@@ -86,7 +86,7 @@ Las páginas sin texto se copian tal cual. Si una página falla, se conserva la 
 | `src/ocr_openvino.py` | OCR `48px` con OpenVINO (encoder y paso del decodificador; el beam search sigue en Python), con vuelta a PyTorch. |
 | `src/detector_cascada.py` | Elección del detector: iGPU → cascada INT8 en CPU (INT8 propone, PyTorch confirma las zonas dudosas) → PyTorch. |
 | `src/optimizaciones_mit.py` | Parches de velocidad sobre manga-image-translator con **resultado idéntico**, como la colocación de textos vectorizada. |
-| `src/render_texto.py` | Escribe el texto traducido en la página (renderer `manga2eng_pillow` de MIT) ~2,3× más rápido con la **misma imagen píxel a píxel**: fuentes y medidas en caché, sin copias de la página entera. Ver [Render del texto](#render-del-texto-render_textopy). |
+| `src/render_texto.py` | Escribe el texto traducido en la página (renderer `manga2eng_pillow` de MIT) ~3× más rápido con la **misma imagen píxel a píxel**: fuentes y medidas en caché, sin copias de la página entera. Ver [Render del texto](#render-del-texto-render_textopy). |
 | `src/ocr_etapa.py` | Lo que rodea a las redes en la etapa de detección + OCR, con **resultado idéntico**: colores en numpy, agrupado en burbujas con prefiltro, entrada del detector sin copias. Ver [Etapa de OCR completa](#etapa-de-ocr-completa-ocr_etapapy). |
 | `src/ocr_rapido.py` | OCR `48px` más rápido en CPU con **texto idéntico bit a bit**: beam search sin trabajo repetido, agrupado de líneas con prefiltro e hilos propios. |
 | `src/pdf_builder.py` | Ensamblaje del PDF sin picos de memoria. |
@@ -586,11 +586,20 @@ El último paso de cada página escribe la traducción en los globos con el rend
 
 | Paso, s/página | Original | Nuevo |
 |---|---|---|
-| Escribir el texto (`render_textblock_list_eng`) | 0,521 | **0,227** (0,266 con la caché vacía) |
-| Componer y guardar el PNG | 0,283 | **0,235** |
+| Escribir el texto (`render_textblock_list_eng`) | 0,521 | **0,164** (0,256 con la caché vacía) |
+| Componer y guardar el PNG | 0,278 | **0,217** |
 | Píxeles distintos | — | **0** |
 
-TABLA_TOMO
+Tomo de prueba entero (24 páginas, `tools/bench_tomo.py`, traducción simulada, `MANGASCAN_OCR=ppocr_mixto`, OCR en serie), corridas intercaladas y con la CPU por debajo de 80 °C antes de cada una:
+
+| Corrida | s/página | CPU·s/página | Etapa render (inpainting + texto + guardado), s | Píxeles distintos (22 páginas con texto) |
+|---|---|---|---|---|
+| main (1.ª / 2.ª) | 11,16 / 11,00 | 17,06 / 17,01 | 79,0 / 77,5 | — |
+| esta rama (1.ª / 2.ª) | 10,66 / 11,22 | 16,68 / 17,50 | 68,5 / 71,6 | **0 / 0** |
+
+La etapa de render baja de ~3,3 a ~2,9 s/página (−0,4 s, −12 %) en todas las corridas, también en otras dos parejas medidas con una caché de 64 fuentes (79-81 s → 70,6 s). El total por página varía ±0,3 s entre corridas por la detección, que este cambio no toca, así que esa diferencia queda dentro del ruido. El texto leído coincide en las 177 burbujas.
+
+**Memoria.** La caché guarda hasta 128 tamaños de fuente (en el tomo salen 78). El RSS del proceso sube ~330 MB, pero casi todo es memoria de archivo: FreeType mapea el mismo `.ttc` en cada tamaño, y esas páginas se comparten en la caché del sistema (como mucho, los 37 MB del archivo). La memoria propia sube ~25 MB. El pico de memoria del cgroup sube ~0,1 GB (5,47 GB frente a 5,36-5,40 GB en main).
 
 Para repetirlo (en un contenedor desechable con la imagen; ver `tools/perfil_render.py`):
 
