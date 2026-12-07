@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--lat-max", type=float, default=15.0)
     ap.add_argument("--fast", action="store_true", help="modo rápido (sin inpainting)")
     ap.add_argument("--etiqueta", default="", help="nombre de la configuración, se guarda en el JSON")
+    ap.add_argument("--guardar-render", help="copia aquí las páginas renderizadas (para compararlas con tools/comparar_render.py)")
     args = ap.parse_args()
 
     sys.path.insert(0, args.src)
@@ -86,6 +87,17 @@ def main() -> int:
     T.detectar_lineas = _cronometrar("deteccion", T.detectar_lineas)
     T._leer = _cronometrar("ocr", T._leer)
     T.renderizar_pagina = _cronometrar("render", T.renderizar_pagina)
+
+    if args.guardar_render:  # el orquestador borra render/ al terminar: copiar cada página al salir
+        Path(args.guardar_render).mkdir(parents=True, exist_ok=True)
+        renderizar = T.renderizar_pagina
+
+        async def renderizar_y_guardar(self, img_path, *a, **k):
+            dest = await renderizar(self, img_path, *a, **k)
+            shutil.copy2(dest, Path(args.guardar_render) / Path(dest).name)
+            return dest
+
+        T.renderizar_pagina = renderizar_y_guardar
 
     traducir_original = T.traducir_pagina
 
